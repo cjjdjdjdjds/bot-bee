@@ -1,6 +1,6 @@
 """🐝 Пчелка — игровой бот ВКонтакте.
 Профиль · валюта · кланы и битвы · бизнесы · дома · машины · VIP · админ-панель с ролями.
-Хранилище: Turso (HTTP API). Единственная зависимость: aiohttp."""
+Хранилище: Turso (HTTP API). Зависимости: aiohttp, Pillow (картинки для «Дурака»)."""
 import asyncio
 import hashlib
 import json
@@ -21,7 +21,7 @@ from aiohttp import web
 def env(name):
     v = os.environ.get(name, "").strip()
     if not v or v.startswith("ВСТАВЬ"):
-        sys.exit(f"❌ Не задана переменная окружения {name} (задайте её в настройках хостинга; на Layero см. layero.json)")
+        sys.exit(f"❌ Не задана переменная окружения {name} (задайте её в настройках хостинга)")
     return v
 
 
@@ -119,6 +119,8 @@ ACHIEVEMENTS = {
     "like1": ("Лайкер", "получить награду за лайк поста", 2_000),
     "shop1": ("Шопоголик", "купить одежду в магазине", 5_000),
     "prestige1": ("Звезда улья", "купить первую престиж-звезду", 50_000),
+    "durak_play": ("Картёжник", "сыграть партию в дурака", 2_000),
+    "durak_win": ("Козырной туз", "выиграть партию в дурака", 15_000),
 }
 # Ежедневные задания: (id, вид для прогресса, текст, нужно сделать, награда)
 QUEST_POOL = [
@@ -136,6 +138,8 @@ QUEST_POOL = [
     ("clan1", "clan_donate", "Внести взнос в казну клана", 1, 3_000),
     ("duel1", "duel", "Участвовать в дуэли", 1, 3_000),
     ("duelwin1", "duel_win", "Выиграть дуэль", 1, 5_000),
+    ("durak1", "durak", "Сыграть партию в дурака", 1, 3_000),
+    ("durakwin1", "durak_win", "Выиграть партию в дурака", 1, 5_000),
 ]
 QUEST_BY_ID = {q[0]: q for q in QUEST_POOL}
 LEVEL_UNLOCKS = [(3, "⚔️ дуэли — /дуэль"), (5, "🤝 второй этап партнёрки (+400 000🍯)"),
@@ -200,6 +204,14 @@ SCHEMA = [
        PRIMARY KEY(user_id,day,quest_id))""",
     """CREATE TABLE IF NOT EXISTS pch_duels(id INTEGER PRIMARY KEY AUTOINCREMENT, challenger INTEGER,
        opponent INTEGER, stake INTEGER, status TEXT DEFAULT 'open', winner INTEGER DEFAULT 0, ts INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS pch_durak_rooms(id INTEGER PRIMARY KEY AUTOINCREMENT, creator INTEGER,
+       peer_id INTEGER, title TEXT DEFAULT '', stake INTEGER, password TEXT DEFAULT '',
+       max_players INTEGER DEFAULT 4, status TEXT DEFAULT 'waiting', created INTEGER, updated INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS pch_durak_players(room_id INTEGER, user_id INTEGER, seat INTEGER,
+       joined INTEGER, PRIMARY KEY(room_id,user_id))""",
+    """CREATE INDEX IF NOT EXISTS idx_durak_players_user ON pch_durak_players(user_id)""",
+    """CREATE TABLE IF NOT EXISTS pch_durak_games(room_id INTEGER PRIMARY KEY, state TEXT,
+       turn_until INTEGER DEFAULT 0, updated INTEGER)""",
 ]
 
 
@@ -384,13 +396,13 @@ MAIN_KB = kb([[("Профиль", "primary"), ("Бонус", "positive"), ("Ра
               [("Бизнес", "secondary"), ("Дом", "secondary"), ("Машина", "secondary")],
               [("Клан", "secondary"), ("Топ", "secondary"), ("Помощь", "secondary")],
               [("Партнёрка", "primary"), ("Магазин", "primary"), ("Гардероб", "secondary")],
-              [("Задания", "primary"), ("Достижения", "secondary"), ("Дуэль", "secondary")]])
+              [("Задания", "primary"), ("Казино", "primary"), ("Дуэль", "secondary")]])
 
 HELP = """🐝 ПЧЕЛКА · РП-экономика ВКонтакте
 ━━━━━━━━━━━━━━
 👤 /профиль [@user] · /баланс · /топ [уровень|кланы|неделя]
 💰 /бонус — ежедневный подарок · /работа — смена
-🎰 /казино <ставка> · /слоты <ставка>
+🎰 /казино — меню (монетка, слоты, дурак) · ставки от 100🍯 без максимума · /слоты <ставка>
 💸 /перевод @user <сумма> · /история — куда уходит мёд
 🏢 /бизнес — пассивный доход
 🏠 /дом · 🚗 /машина — имущество: бонусы и мощь
@@ -500,8 +512,8 @@ class Ctx:
         s.chat = s.peer > 2_000_000_000
         s.u = None
 
-    async def reply(s, text, img=None, ikb=None):
-        await s.b.send(s.peer, text, img, ikb=ikb)
+    async def reply(s, text, img=None, ikb=None, img_data=None):
+        await s.b.send(s.peer, text, img, ikb=ikb, img_data=img_data)
 
 
 MENT = re.compile(r"\[id(\d+)\|[^\]]*\]")
@@ -518,6 +530,7 @@ class Bot:
         s.media, s.media_off, s.up_lock, s.photo_err = {}, 0.0, asyncio.Lock(), ""
         s.granting = False
         s.notified, s.pending_broadcast = set(), {}
+        s.durak_locks = defaultdict(asyncio.Lock)
 
     # ── VK API ──
     async def vk(s, method, **p):
@@ -568,7 +581,25 @@ class Bot:
             await s.db.x("INSERT OR REPLACE INTO pch_media(key,att,sig) VALUES(?,?,?)", (key, att, sig))
             return att
 
-    async def send(s, peer, text, img=None, kb=None, ikb=None):
+    async def photo_bytes(s, data, filename="durak.jpg"):
+        """Загружает свежую сгенерированную картинку (для «Дурака» — каждый ход новый снимок стола)."""
+        if not data or time.time() < s.media_off:
+            return None
+        async with s.up_lock:
+            try:
+                srv = await s.vk("photos.getMessagesUploadServer")
+                form = aiohttp.FormData()
+                form.add_field("photo", data, filename=filename, content_type="image/jpeg")
+                async with s.http.post(srv["upload_url"], data=form) as r:
+                    up = await r.json(content_type=None)
+                ph = (await s.vk("photos.saveMessagesPhoto", photo=up["photo"], server=up["server"], hash=up["hash"]))[0]
+                return f"photo{ph['owner_id']}_{ph['id']}" + (f"_{ph['access_key']}" if ph.get("access_key") else "")
+            except Exception as e:
+                s.media_off, s.photo_err = time.time() + 600, f"{type(e).__name__}: {e}"
+                log.warning("динамическая картинка не загрузилась (%s). 10 минут шлём без фото", e)
+                return None
+
+    async def send(s, peer, text, img=None, kb=None, ikb=None, img_data=None):
         p = dict(peer_id=peer, message=text[:4000], random_id=random.getrandbits(31), disable_mentions=1)
         if ikb:
             p["keyboard"] = ikb
@@ -576,7 +607,11 @@ class Bot:
             p["keyboard"] = kb
         elif peer < 2_000_000_000:
             p["keyboard"] = MAIN_KB
-        if img and (peer < 2_000_000_000 or IMAGES_IN_CHATS):
+        if img_data:
+            att = await s.photo_bytes(img_data)
+            if att:
+                p["attachment"] = att
+        elif img and (peer < 2_000_000_000 or IMAGES_IN_CHATS):
             att = await s.photo(img)
             if att:
                 p["attachment"] = att
@@ -668,6 +703,13 @@ class Bot:
         while True:
             await asyncio.sleep(300)
             try:
+                self_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+                if self_url:  # keep-alive: не даём хостингу усыпить сервис между входящими событиями
+                    try:
+                        async with s.http.get(self_url, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                            await r.text()
+                    except Exception as e:
+                        log.warning("keep-alive пинг %s: %s", self_url, e)
                 await expire_duels(s)  # ставки истёкших дуэлей возвращаем, даже если игроки молчат
                 for u in await s.db.q("SELECT id,last_bonus FROM users WHERE notify=1"):
                     uid, t = u["id"], now()
@@ -689,6 +731,15 @@ class Bot:
                     s.notified.clear()
             except Exception:
                 log.exception("notify_loop")
+
+    async def durak_loop(s):
+        """Каждые 20 секунд проверяем таймеры ходов в «Дураке» (3 минуты на ход)."""
+        while True:
+            await asyncio.sleep(20)
+            try:
+                await durak_tick(s)
+            except Exception:
+                log.exception("durak_loop")
 
     async def poll(s):
         """Long Poll. Позицию (ts) храним между обрывами связи — события не теряются."""
@@ -722,8 +773,11 @@ class Bot:
         except Exception:
             return web.Response(text="ok")
         if d.get("type") == "confirmation":
+            log.info("callback: подтверждение от ВК")
             return web.Response(text=VK_CONFIRM or "ok")
+        log.info("callback: событие %s (event_id=%s)", d.get("type"), d.get("event_id"))
         if VK_SECRET and d.get("secret") != VK_SECRET:
+            log.warning("callback: неверный секрет от ВК — запрос отклонён (проверьте VK_SECRET)")
             return web.Response(text="forbidden", status=403)
         eid = d.get("event_id")
         if eid:
@@ -1261,9 +1315,50 @@ class Bot:
                         await s.send(peer, text, "business", ikb=kb)
                     return
                 return await answer("Неизвестное действие")
+            if cmd == "casino_menu":
+                act = pl.get("act")
+                if act == "coin":
+                    await answer("🎲 Монетка: /казино <ставка>")
+                    return await edit("🎲 МОНЕТКА\nСтавка от 100🍯, максимума нет. Выигрыш ×2.\nПример: /казино 1000", casino_menu_kb())
+                if act == "slots":
+                    await answer("🎰 Слоты: /слоты <ставка>")
+                    return await edit("🎰 СЛОТЫ\nСтавка от 100🍯, максимума нет. Пара ×1.4, три одинаковых — до ×25.\nПример: /слоты 1000", casino_menu_kb())
+                if act == "durak":
+                    text, kb = await durak_lobby(s, uid)
+                    await answer("🃏 Дурак: открытые комнаты ниже")
+                    return await edit(text, kb)
+                return await answer("Неизвестное действие")
+            if cmd == "durak_act":
+                act, rid = pl.get("act"), num(pl.get("room"))
+                if act == "create_hint":
+                    await answer("🃏 Создайте комнату командой ниже")
+                    return await edit(durak_create_help())
+                if act == "join":
+                    text = await durak_join(s, rid, uid, "")
+                    await answer(text.split("\n")[0])
+                    return await edit(text)
+                if act == "start":
+                    text = await durak_start_room(s, rid, uid)
+                    await answer(text.split("\n")[0])
+                    return await edit(text)
+                if act in ("leave", "cancel"):
+                    text = await durak_leave(s, rid, uid)
+                    await answer(text.split("\n")[0])
+                    return await edit(text)
+                if act == "status":
+                    text = await durak_send_hand(s, rid, uid)
+                    await answer("🃏 Карты и ход — у вас в личке")
+                    return await edit(text)
+                return await answer("Неизвестное действие")
+            if cmd == "dm":  # ход кнопкой в личке: карта + (для защиты) добьём первую подходящую пару
+                text = await durak_do_move(s, num(pl.get("room")), uid, pl.get("act") or "play",
+                                           card=num(pl.get("card")) if "card" in pl else None,
+                                           target=num(pl.get("target")) or None)
+                await answer(text.split("\n")[0])
+                return await edit(text)
             if cmd in ("casino", "slots"):
                 bet = num(pl.get("bet"))
-                if bet < 100 or bet > 5_000_000:
+                if bet < 100:
                     return await answer("🎰 Укажите ставку кнопкой из прошлого сообщения или командой")
                 text = await (do_casino(s, uid, bet) if cmd == "casino" else do_slots(s, uid, bet))
                 await answer(text.split("\n")[0] + (" " + text.split("\n")[1] if "\n" in text else ""))
@@ -1632,8 +1727,8 @@ async def h_top(b, c):
 # ═════════════════════════ Казино ═════════════════════════
 async def get_bet(c):
     amt = parse_amount(c.args[0], c.u["money"]) if c.args else None
-    if not amt or amt < 100 or amt > 5_000_000:
-        await c.reply(f"🎰 Укажите ставку: /{c.cmd} 1000 (от 100 до 5кк)")
+    if not amt or amt < 100:
+        await c.reply(f"🎰 Укажите ставку: /{c.cmd} 1000 (минимум 100🍯, максимума нет)")
         return None
     if amt > c.u["money"]:
         await c.reply(f"❌ Не хватает мёда. Баланс: {fm(c.u['money'])}")
@@ -1654,14 +1749,29 @@ async def do_casino(b, uid, bet):
     return f"🎰 Казино «Улей»\n{head}\n💰 Баланс: {fm(await b.balance(uid))}"
 
 
+def casino_menu_kb():
+    return ikb([[("🎲 Монетка", {"cmd": "casino_menu", "act": "coin"}, "primary"),
+                 ("🎰 Слоты", {"cmd": "casino_menu", "act": "slots"}, "secondary"),
+                 ("🃏 Дурак", {"cmd": "casino_menu", "act": "durak"}, "positive")]])
+
+
+CASINO_MENU_TEXT = ("🎰 КАЗИНО «Улей» — выберите игру:\n"
+                    "🎲 Монетка — /казино <ставка>\n🎰 Слоты — /слоты <ставка>\n"
+                    "🃏 Дурак — комнаты 2–4 игрока, банк делят вышедшие: /дурак\n"
+                    "Ставки от 100🍯, максимума нет.")
+
+
 @command("casino", "казино", "монетка")
 async def h_casino(b, c):
+    if not c.args:  # голое «казино» (в т.ч. кнопка) — меню игр, ставка — уже в конкретной игре
+        return await c.reply(CASINO_MENU_TEXT, "casino", ikb=casino_menu_kb())
     bet = await get_bet(c)
     if not bet:
         return
     text = await do_casino(b, c.uid, bet)
     kb = ikb([[("🎲 Ещё раз", {"cmd": "casino", "bet": bet}, "primary"),
-               ("🎰 Слоты", {"cmd": "slots", "bet": bet}, "secondary")]])
+               ("🎰 Слоты", {"cmd": "slots", "bet": bet}, "secondary")],
+              [("🃏 Дурак", {"cmd": "casino_menu", "act": "durak"}, "positive")]])
     await c.reply(text, "casino", ikb=kb)
 
 
@@ -1689,7 +1799,8 @@ async def h_slots(b, c):
         return
     text = await do_slots(b, c.uid, bet)
     kb = ikb([[("🎰 Ещё раз", {"cmd": "slots", "bet": bet}, "primary"),
-               ("🎲 Казино", {"cmd": "casino", "bet": bet}, "secondary")]])
+               ("🎲 Казино", {"cmd": "casino", "bet": bet}, "secondary")],
+              [("🃏 Дурак", {"cmd": "casino_menu", "act": "durak"}, "positive")]])
     await c.reply(text, "slots", ikb=kb)
 
 
@@ -2057,7 +2168,7 @@ AHELP = [
     ("givemoney", "/givemoney @user 50000 — выдать мёд (5к, 2кк…)"),
     ("givemoney", "/takemoney @user 1000 — забрать мёд"),
     ("stats", "/stats — статистика бота"),
-    ("broadcast", "/broadcast текст — превью и подтверждение кнопкой, затем рассылка в беседы"),
+    ("broadcast", "/broadcast текст — превью и подтверждение кнопкой, затем рассылка во все беседы и в лички"),
     ("log", "/alog — последние действия админов"),
     ("reports", "/репорты — открытые репорты · /принять N — взять репорт · /ответ «текст» — ответить (один ответ, репорт закрывается)"),
     ("clothes", "/newcloth <тип> <название> — создать одежду (аксессуар, футболка, штаны, кроссовки) · /clothlist · /delcloth N"),
@@ -2247,13 +2358,22 @@ async def h_stats(b, c):
 
 
 async def do_broadcast(b, admin, text):
-    n = 0
-    for peer in sorted(b.chats)[:100]:
-        await b.send(peer, f"📢 {text}")
-        n += 1
-        await asyncio.sleep(0.1)
-    await b.log_a(admin, "broadcast", 0, text[:200])
-    await b.send(admin, f"✅ Рассылка отправлена в беседы: {n}" + (f" (всего бесед {len(b.chats)}, отправлено первым 100)" if len(b.chats) > 100 else ""))
+    """Рассылка во все беседы, где состоит бот, и в лички всем, кто боту писал (started=1)."""
+    sent_chats = sent_pm = failed = 0
+    for peer in sorted(b.chats):
+        if await b.send(peer, f"📢 {text}"):
+            sent_chats += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.12)
+    for r in await b.db.q("SELECT id FROM users WHERE started=1 ORDER BY id"):
+        if await b.send(r["id"], f"📢 {text}"):
+            sent_pm += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.25)  # бережём лимиты ВК на отправку в лички
+    await b.log_a(admin, "broadcast", 0, f"беседы {sent_chats}, лички {sent_pm}, не дошло {failed}: {text[:120]}")
+    await b.send(admin, f"✅ Рассылка готова: беседы — {sent_chats}, лички — {sent_pm}, не дошло — {failed}.")
 
 
 @command("broadcast", "рассылка")
@@ -2264,9 +2384,11 @@ async def h_broadcast(b, c):
         return await c.reply("Использование: /broadcast текст — сначала покажу превью, отправка по кнопке")
     token = secrets.token_hex(6)
     b.pending_broadcast[token] = (c.uid, c.raw, now())
+    n_pm = (await b.db.q1("SELECT COUNT(*) n FROM users WHERE started=1"))["n"]
     kb = ikb([[("📢 Отправить", {"cmd": "bc", "token": token, "ok": 1}, "positive"),
                ("❌ Отмена", {"cmd": "bc", "token": token}, "negative")]])
-    await c.reply(f"📢 Рассылка в беседы: {min(len(b.chats), 100)} (всего {len(b.chats)})\n━━━━━━━━━━━━━━\n{c.raw}\n"
+    await c.reply(f"📢 Рассылка во все чаты: беседы — {len(b.chats)}, лички (кто писал боту) — {n_pm}\n"
+                  f"━━━━━━━━━━━━━━\n{c.raw}\n"
                   f"━━━━━━━━━━━━━━\nНажмите «Отправить» — действие нельзя будет отменить.", ikb=kb)
 
 
@@ -3262,6 +3384,895 @@ async def h_duel(b, c):
                   f"вернётся при отказе или истечении за 5 минут.")
 
 
+# ═════════════════════════ Дурак (комнаты 2–4 игрока, 36 карт, не переводной) ═════════════════════════
+# Карты лежат в личках игроков; стол и каждый ход — публичным сообщением с новым фото в чат комнаты.
+DURAK_TURN_SECONDS = 180  # 3 минуты на ход
+DURAK_RANKS = ["6", "7", "8", "9", "10", "J", "Q", "K", "A"]
+DURAK_SUITS = ["♠", "♥", "♦", "♣"]  # индексы 0..3; козырь определяется по нижней карте колоды
+FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception:
+    Image = None
+_FONT_CACHE = {}
+
+
+def _pil_font(size, bold=False):
+    key = (size, bold)
+    if key in _FONT_CACHE:
+        return _FONT_CACHE[key]
+    names = ["DejaVuSans-Bold.ttf"] if bold else ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf"]
+    font = None
+    for base in (FONTS_DIR, "/usr/share/fonts/truetype/dejavu"):
+        for name in names:
+            try:
+                font = ImageFont.truetype(os.path.join(base, name), size)
+                break
+            except Exception:
+                continue
+        if font is not None:
+            break
+    if font is None:
+        font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+
+def d_rank(code):
+    return 6 + code % 9
+
+
+def d_suit(code):
+    return code // 9
+
+
+def d_label(code):
+    return f"{DURAK_RANKS[code % 9]}{DURAK_SUITS[code // 9]}"
+
+
+def d_beats(att, dfn, trump):
+    return (d_suit(dfn) == d_suit(att) and d_rank(dfn) > d_rank(att)) or (d_suit(dfn) == trump and d_suit(att) != trump)
+
+
+def _d_hand(state, uid):
+    return state["hands"].setdefault(str(uid), [])
+
+
+def _d_sorted(hand):
+    return sorted(hand, key=lambda c: (d_suit(c), d_rank(c)))
+
+
+def _d_seat_next(players, uid):
+    return players[(players.index(uid) + 1) % len(players)]
+
+
+def _d_rotation(players, start):
+    i = players.index(start)
+    return [players[(i + k) % len(players)] for k in range(len(players))]
+
+
+def _d_next_active(state, uid):
+    cand = _d_seat_next(state["players"], uid)
+    while cand in state["out"]:
+        cand = _d_seat_next(state["players"], cand)
+    return cand
+
+
+def _d_throw_order(state):
+    return [u for u in _d_rotation(state["players"], state["attacker"])
+            if u != state["defender"] and u not in state["out"]]
+
+
+def _d_refill(state, last_uid=None):
+    order = _d_rotation(state["players"], state["attacker"])
+    if last_uid is not None and last_uid in order:
+        order = [u for u in order if u != last_uid] + [last_uid]
+    for uid in order:
+        hand = _d_hand(state, uid)
+        while len(hand) < 6 and state["deck"]:
+            hand.append(state["deck"].pop(0))
+    for uid in state["players"]:
+        state["hands"][str(uid)] = _d_sorted(_d_hand(state, uid))
+
+
+def _d_finish_bout(state, success, events, names):
+    defender = state["defender"]
+    flat = []
+    for pair in state["table"]:
+        flat.append(pair["a"])
+        if pair["d"] is not None:
+            flat.append(pair["d"])
+    state["table"] = []
+    if success:
+        events.append(f"✅ {names[defender]} отбился!")
+    else:
+        _d_hand(state, defender).extend(flat)
+        state["hands"][str(defender)] = _d_sorted(_d_hand(state, defender))
+        events.append(f"🃏 {names[defender]} забирает карты со стола")
+    _d_refill(state, last_uid=None if success else defender)
+    if not state["deck"]:
+        for uid in _d_rotation(state["players"], state["attacker"]):
+            if not _d_hand(state, uid) and uid not in state["out"]:
+                state["out"].append(uid)
+    active = [u for u in state["players"] if u not in state["out"]]
+    if len(active) <= 1:
+        loser = active[0] if active else 0
+        state["winners"] = [u for u in state["players"] if u != loser]
+        state["loser"] = loser
+        state["ended"] = True
+        state["phase"] = "done"
+        state["turn"] = 0
+        state["queue"] = []
+        events.append(f"🏁 Партия окончена! Дурак: {names[loser]}." if loser else "🏁 Ничья! Все вышедшие делят банк.")
+        return
+    cand = defender if success else _d_next_active(state, defender)
+    while cand in state["out"]:
+        cand = _d_seat_next(state["players"], cand)
+    state["attacker"] = cand
+    state["defender"] = _d_next_active(state, cand)
+    state["phase"] = "attack"
+    state["turn"] = cand
+    state["queue"] = []
+    state["limit"] = len(_d_hand(state, state["defender"]))
+
+
+def _d_pass(state, events, names):
+    if not state["queue"]:
+        raise ValueError("Сейчас некому пасовать.")
+    uid = state["queue"].pop(0)
+    events.append(f"⏭ {names[uid]} пасует")
+    if state["queue"]:
+        state["turn"] = state["queue"][0]
+    else:
+        _d_finish_bout(state, True, events, names)
+
+
+def _d_timeout_step(state, events, names):
+    if state["phase"] == "attack":
+        old = state["attacker"]
+        new_att = _d_next_active(state, state["defender"])
+        state["attacker"] = new_att
+        state["defender"] = _d_next_active(state, new_att)
+        state["limit"] = len(_d_hand(state, state["defender"]))
+        state["turn"] = new_att
+        state["queue"] = []
+        events.append(f"⏳ {names[old]} не успел начать бой за 3 минуты — атака переходит {names[new_att]}")
+    elif state["phase"] == "defense":
+        events.append(f"⏳ {names[state['defender']]} не успел отбиться за 3 минуты")
+        _d_finish_bout(state, False, events, names)
+    elif state["phase"] == "throw":
+        _d_pass(state, events, names)
+
+
+def _d_process_timeouts(state, turn_until, names, events):
+    steps = 0
+    while turn_until and turn_until < now() and not state.get("ended") and steps < 50:
+        _d_timeout_step(state, events, names)
+        turn_until += DURAK_TURN_SECONDS
+        steps += 1
+    if state.get("ended"):
+        return 0
+    return turn_until if turn_until and turn_until > now() else now() + DURAK_TURN_SECONDS
+
+
+def _d_apply(state, uid, action, card, target, events, names):
+    if state.get("ended"):
+        raise ValueError("Партия уже окончена.")
+    if uid not in state["players"]:
+        raise ValueError("Вы не участник этой комнаты.")
+    if state["turn"] != uid:
+        raise ValueError(f"Сейчас ход {names.get(state['turn'], 'другого игрока')}, а не ваш.")
+    hand = _d_hand(state, uid)
+    phase = state["phase"]
+    if action == "take":
+        if phase != "defense":
+            raise ValueError("Взять можно только когда вы отбиваетесь.")
+        events.append(f"🃏 {names[uid]} берёт карты")
+        _d_finish_bout(state, False, events, names)
+        return
+    if action == "pass":
+        if phase != "throw":
+            raise ValueError("Пасовать можно только в фазе подкидывания.")
+        _d_pass(state, events, names)
+        return
+    if action != "play":
+        raise ValueError("Неизвестное действие. Доступно: сходить, бить, взять, пас.")
+    if card is None or card not in hand:
+        raise ValueError("У вас нет такой карты. Номера карт — в вашем последнем сообщении из лички.")
+    if phase == "attack":
+        hand.remove(card)
+        state["table"].append({"a": card, "d": None})
+        state["phase"] = "defense"
+        state["turn"] = state["defender"]
+        events.append(f"⚔️ {names[uid]} ходит {d_label(card)}")
+    elif phase == "throw":
+        ranks = {d_rank(p["a"]) for p in state["table"]} | {d_rank(p["d"]) for p in state["table"] if p["d"] is not None}
+        if d_rank(card) not in ranks:
+            raise ValueError("Подкидывать можно только карты рангов, уже лежащих на столе.")
+        if len(state["table"]) >= state.get("limit", 6):
+            raise ValueError("Больше подкидывать нельзя: у защитника столько карт, сколько пар на столе.")
+        hand.remove(card)
+        state["table"].append({"a": card, "d": None})
+        state["phase"] = "defense"
+        state["turn"] = state["defender"]
+        state["queue"] = []
+        events.append(f"⚔️ {names[uid]} подкидывает {d_label(card)}")
+    elif phase == "defense":
+        idx = None
+        if target is not None:
+            if not (1 <= target <= len(state["table"])):
+                raise ValueError("Такой пары на столе нет.")
+            idx = target - 1
+            if state["table"][idx]["d"] is not None:
+                raise ValueError("Эта пара уже побита.")
+            if not d_beats(state["table"][idx]["a"], card, state["trump"]):
+                raise ValueError(f"{d_label(card)} не бьёт {d_label(state['table'][idx]['a'])}.")
+        else:
+            for i, pair in enumerate(state["table"]):
+                if pair["d"] is None and d_beats(pair["a"], card, state["trump"]):
+                    idx = i
+                    break
+            if idx is None:
+                raise ValueError("Этой картой ничего нельзя побить. Остаётся «взять».")
+        hand.remove(card)
+        state["table"][idx]["d"] = card
+        events.append(f"🛡 {names[uid]} бьёт {d_label(state['table'][idx]['a'])} картой {d_label(card)}")
+        if all(p["d"] is not None for p in state["table"]):
+            state["queue"] = _d_throw_order(state)
+            if state["queue"]:
+                state["phase"] = "throw"
+                state["turn"] = state["queue"][0]
+            else:
+                _d_finish_bout(state, True, events, names)
+        # иначе фаза остаётся defense:true и тот же игрок бьёт следующую карту
+    else:
+        raise ValueError("Сейчас нельзя ходить картой.")
+    state["hands"][str(uid)] = _d_sorted(_d_hand(state, uid))
+
+
+def _d_parse_selector(state, uid, token):
+    """Номер карты из руки (по сортировке из лички) или запись вида 10♥ / Qs. None — не разобрали."""
+    hand = _d_sorted(_d_hand(state, uid)) if state else []
+    token = (token or "").strip()
+    if token.isdigit():
+        i = int(token) - 1
+        return hand[i] if 0 <= i < len(hand) else None
+    m = re.fullmatch(r"(10|[6-9]|[jqkaJQKA])\s*([♠♥♦♣shdcSHDC])", token)
+    if not m:
+        return None
+    rv = m.group(1).upper()
+    rank = int(rv) if rv.isdigit() else {"J": 11, "Q": 12, "K": 13, "A": 14}[rv]
+    suit = {"♠": 0, "S": 0, "♥": 1, "H": 1, "♦": 2, "D": 2, "♣": 3, "C": 3}[m.group(2).upper()]
+    return suit * 9 + (rank - 6)
+
+
+# ── картинки через Pillow: стол и рука, каждый ход — новый снимок ──
+def _draw_card(draw, x, y, code, w=92, h=128, gold=False, num=None, back=False):
+    if back:
+        draw.rounded_rectangle([x, y, x + w, y + h], radius=10, fill=(28, 66, 150), outline=(240, 240, 240), width=2)
+        draw.rounded_rectangle([x + 8, y + 8, x + w - 8, y + h - 8], radius=7, outline=(180, 200, 255), width=2)
+        draw.text((x + w // 2 - 10, y + h // 2 - 16), "?", font=_pil_font(30, True), fill=(220, 230, 255))
+        return
+    suit, rank = d_suit(code), d_rank(code)
+    color = (200, 30, 45) if suit in (1, 2) else (25, 25, 35)
+    draw.rounded_rectangle([x, y, x + w, y + h], radius=10, fill=(252, 252, 250),
+                           outline=(230, 180, 40) if gold else (40, 40, 40), width=4 if gold else 2)
+    label = f"{DURAK_RANKS[rank - 6]}{DURAK_SUITS[suit]}"
+    draw.text((x + 7, y + 5), label, font=_pil_font(25, True), fill=color)
+    draw.text((x + w // 2 - 17, y + h // 2 - 26), DURAK_SUITS[suit], font=_pil_font(44, True), fill=color)
+    if num is not None:
+        cx, cy = x + w // 2, y + h + 4
+        draw.ellipse([cx - 15, cy, cx + 15, cy + 30], fill=(20, 20, 30), outline=(255, 255, 255), width=2)
+        txt = str(num)
+        bb = draw.textbbox((0, 0), txt, font=_pil_font(17, True))
+        draw.text((cx - (bb[2] - bb[0]) // 2, cy + 5), txt, font=_pil_font(17, True), fill=(255, 255, 255))
+
+
+def _center_text(draw, cx, y, text, size, fill, bold=True):
+    font = _pil_font(size, bold)
+    bb = draw.textbbox((0, 0), text, font=font)
+    draw.text((cx - (bb[2] - bb[0]) // 2, y), text, font=font, fill=fill)
+
+
+def durak_table_image(room, state, names):
+    if Image is None:
+        return None
+    try:
+        from io import BytesIO
+        img = Image.new("RGB", (1100, 650), (34, 96, 52))
+        draw = ImageDraw.Draw(img)
+        draw.text((24, 16), f"ДУРАК · комната #{room['id']}", font=_pil_font(32, True), fill=(255, 255, 255))
+        draw.text((830, 22), f"ставка {room['stake']:,}".replace(",", " "), font=_pil_font(24, True), fill=(255, 230, 150))
+        players = state["players"]
+        bw = (1052 - 10 * (len(players) - 1)) // max(1, len(players))
+        for i, uid in enumerate(players):
+            x = 24 + i * (bw + 10)
+            role = "ВЫШЕЛ" if uid in state["out"] else ("атака" if uid == state["attacker"] else ("защита" if uid == state["defender"] else ""))
+            draw.rounded_rectangle([x, 66, x + bw, 126], radius=10, fill=(24, 72, 38), outline=(255, 255, 255), width=2)
+            nm = (names.get(uid, f"id{uid}") or "")[:20]
+            draw.text((x + 10, 74), nm, font=_pil_font(19, True), fill=(255, 255, 255))
+            sub = f"карт: {len(_d_hand(state, uid))}" + (f" · {role}" if role else "")
+            draw.text((x + 10, 100), sub, font=_pil_font(17), fill=(210, 240, 210))
+        pairs = state["table"]
+        if pairs:
+            step = 150 if len(pairs) <= 5 else max(105, 980 // len(pairs))
+            total_w = step * (len(pairs) - 1) + 92 + 24
+            x0 = max(20, (1100 - total_w) // 2)
+            for i, pair in enumerate(pairs):
+                x = x0 + i * step
+                draw.text((x + 34, 150), f"№{i + 1}", font=_pil_font(19, True), fill=(255, 255, 255))
+                _draw_card(draw, x, 182, pair["a"])
+                if pair["d"] is not None:
+                    _draw_card(draw, x + 24, 208, pair["d"], gold=(d_suit(pair["d"]) == state["trump"]))
+                else:
+                    draw.rounded_rectangle([x + 24, 208, x + 116, 336], radius=10, outline=(255, 255, 255), width=2)
+        else:
+            _center_text(draw, 550, 270, "Стол пуст — ждём первого хода", 30, (230, 255, 230))
+        _draw_card(draw, 30, 452, state["trump_card"], gold=True)
+        draw.text((30, 592), f"КОЗЫРЬ {DURAK_SUITS[state['trump']]}", font=_pil_font(22, True), fill=(255, 230, 150))
+        deck_n = max(0, len(state["deck"]) - 1)
+        for k in range(min(3, deck_n)):
+            _draw_card(draw, 950 - k * 10, 470 + k * 3, 0, w=70, h=100, back=True)
+        draw.text((800, 592), f"В колоде: {deck_n}", font=_pil_font(22, True), fill=(255, 255, 255))
+        turn_txt = "Партия окончена" if state.get("ended") else f"Ход: {names.get(state['turn'], '')}"
+        _center_text(draw, 550, 596, turn_txt, 24, (255, 255, 255))
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=82)
+        return buf.getvalue()
+    except Exception as e:
+        log.warning("фото стола дурака: %s", e)
+        return None
+
+
+def durak_hand_image(room, state, uid, name):
+    if Image is None:
+        return None
+    try:
+        from io import BytesIO
+        img = Image.new("RGB", (1000, 540), (42, 54, 104))
+        draw = ImageDraw.Draw(img)
+        draw.text((24, 18), f"{(name or 'Игрок')[:24]} · комната #{room['id']}", font=_pil_font(29, True), fill=(255, 255, 255))
+        draw.text((24, 58), f"Козырь: {DURAK_SUITS[state['trump']]} · золотым — козырные карты", font=_pil_font(21), fill=(200, 215, 255))
+        hand = _d_sorted(_d_hand(state, uid))
+        if not hand:
+            _center_text(draw, 500, 250, "Рука пуста", 34, (255, 255, 255))
+        else:
+            w, h = 116, 160
+            step = 140 if len(hand) == 1 else min(140, (956 - w) // (len(hand) - 1))
+            x0 = (1000 - (w + step * (len(hand) - 1))) // 2
+            for i, code in enumerate(hand):
+                _draw_card(draw, x0 + i * step, 150, code, w=w, h=h, gold=(d_suit(code) == state["trump"]), num=i + 1)
+        _center_text(draw, 500, 470, "Номер под картой — для команды /дурак сходить <номер>", 22, (220, 230, 255))
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=82)
+        return buf.getvalue()
+    except Exception as e:
+        log.warning("фото руки дурака: %s", e)
+        return None
+
+
+# ── БД: комнаты, игроки, состояние игры ──
+async def _durak_my_room(b, uid):
+    return await b.db.q1("SELECT r.* FROM pch_durak_rooms r JOIN pch_durak_players p ON p.room_id=r.id "
+                         "WHERE p.user_id=? AND r.status IN ('waiting','playing') ORDER BY r.id DESC", (uid,))
+
+
+async def _durak_players(b, rid):
+    return [r["user_id"] for r in await b.db.q("SELECT user_id FROM pch_durak_players WHERE room_id=? ORDER BY seat", (rid,))]
+
+
+async def _durak_names(b, uids):
+    names, ln_s = {}, {}
+    for uid in uids:
+        u = await b.user(uid)
+        names[uid] = u["name"] or f"id{uid}"
+        ln_s[uid] = ln(u)
+    return names, ln_s
+
+
+async def _durak_save(b, rid, state, turn_until):
+    await b.db.x("INSERT OR REPLACE INTO pch_durak_games(room_id,state,turn_until,updated) VALUES(?,?,?,?)",
+                 (rid, json.dumps(state, ensure_ascii=False), int(turn_until or 0), now()))
+    await b.db.x("UPDATE pch_durak_rooms SET updated=? WHERE id=?", (now(), rid))
+
+
+async def durak_room_text(b, room):
+    players = await _durak_players(b, room["id"])
+    names, ln_s = await _durak_names(b, players or [room["creator"]])
+    status_txt = {"waiting": "⏳ ожидает игроков", "playing": "🃏 идёт игра",
+                  "done": "✅ завершена", "cancelled": "❌ отменена"}.get(room["status"], room["status"])
+    lines = [f"🃏 ДУРАК · комната #{room['id']} «{room['title'] or 'Без названия'}» — {status_txt}",
+             "━━━━━━━━━━━━━━",
+             f"👑 Создатель: {ln_s.get(room['creator'], 'id' + str(room['creator']))}",
+             f"💰 Ставка: {fm(room['stake'])} (минимум 100, максимума нет) · 👥 Игроки: {len(players)}/{room['max_players']}"
+             + (" · 🔒 есть пароль" if room["password"] else " · без пароля")]
+    g = await b.db.q1("SELECT * FROM pch_durak_games WHERE room_id=?", (room["id"],)) if room["status"] == "playing" else None
+    state = None
+    if g:
+        state = json.loads(g["state"])
+        lines += [f"♠️ Козырь: {DURAK_SUITS[state['trump']]} · в колоде: {len(state['deck'])}",
+                  f"⚔️ Атака: {ln_s.get(state['attacker'], '')} · 🛡 Защита: {ln_s.get(state['defender'], '')}",
+                  f"🎲 Ход: {ln_s.get(state['turn'], '—')} · ⏱ осталось {fdur(g['turn_until'] - now())} из 3 минут"]
+        for uid in players:
+            lines.append(f"• {ln_s.get(uid, '')} — карт: {len(_d_hand(state, uid))}{' · вышел' if uid in state['out'] else ''}")
+    else:
+        for uid in players:
+            lines.append(f"• {ln_s.get(uid, '')}{' 👑' if uid == room['creator'] else ''}")
+    return "\n".join(lines), state
+
+
+def durak_create_help():
+    return ("🃏 СОЗДАТЬ КОМНАТУ ДУРАКА\n━━━━━━━━━━━━━━\n"
+            "/дурак создать <ставка> [макс:2-4] [пароль:xxx] [название комнаты]\n"
+            "Примеры:\n/дурак создать 5000\n/дурак создать 50000 макс:4 пароль:777 Битва за мёд\n"
+            "Ставка спишется у вас при создании, у остальных — при входе. "
+            "Минимум 100🍯, максимума нет. Комнату найдут в /дурак список.")
+
+
+async def durak_lobby(b, uid, query=""):
+    rows = await b.db.q("SELECT r.*, u.name cname, (SELECT COUNT(*) FROM pch_durak_players p WHERE p.room_id=r.id) n "
+                        "FROM pch_durak_rooms r JOIN users u ON u.id=r.creator WHERE r.status='waiting' ORDER BY r.id DESC LIMIT 30")
+    q = (query or "").strip().lower()
+    shown = []
+    for r in rows:
+        if r["n"] >= r["max_players"]:
+            continue
+        if q and q not in (r["title"] or "").lower() and q not in (r["cname"] or "").lower() and q != str(r["creator"]) and q != str(r["id"]):
+            continue
+        shown.append(r)
+    if not shown:
+        text = ("🃏 ДУРАК · открытых комнат нет.\nСоздайте свою: /дурак создать <ставка>\n" + durak_create_help())
+        kb = ikb([[("🃏 Создать комнату", {"cmd": "durak_act", "act": "create_hint"}, "positive")]])
+        return text, kb
+    lines = ["🃏 ДУРАК · открытые комнаты", "━━━━━━━━━━━━━━"]
+    for r in shown[:10]:
+        lines.append(f"№{r['id']} «{r['title'] or 'Без названия'}»{' 🔒' if r['password'] else ''} · {fm(r['stake'])} · "
+                     f"👥 {r['n']}/{r['max_players']} · создал [id{r['creator']}|{r['cname'] or r['creator']}]")
+    lines.append("━━━━━━━━━━━━━━\nВойти: кнопкой ниже или /дурак войти <№> [пароль:xxx]\n"
+                 "Найти по слову: /дурак список <слово>")
+    rows_kb = []
+    for r in shown[:6]:
+        rows_kb.append([(f"🃏 Войти №{r['id']}", {"cmd": "durak_act", "act": "join", "room": r["id"]}, "positive")])
+    rows_kb.append([("🃏 Создать комнату", {"cmd": "durak_act", "act": "create_hint"}, "secondary"),
+                    ("🔄 Обновить", {"cmd": "casino_menu", "act": "durak"}, "secondary")])
+    return "\n".join(lines), ikb(rows_kb)
+
+
+async def durak_create_room(b, creator, peer, stake, max_players, password, title):
+    mine = await _durak_my_room(b, creator)
+    if mine:
+        return f"🃏 Вы уже в комнате №{mine['id']} ({mine['status']}). Сначала выйдите: /дурак выйти"
+    if not await b.spend(creator, stake):
+        return f"❌ Не хватает мёда: нужно {fm(stake)}, у вас {fm((await b.user(creator))['money'])}"
+    try:
+        rid = (await b.db.run("INSERT INTO pch_durak_rooms(creator,peer_id,title,stake,password,max_players,status,created,updated) "
+                              "VALUES(?,?,?,?,?,?, 'waiting', ?, ?)",
+                              (creator, peer, title, stake, password, max_players, now(), now()))).last
+        await b.db.x("INSERT INTO pch_durak_players(room_id,user_id,seat,joined) VALUES(?,?,1,?)", (rid, creator, now()))
+    except Exception:
+        await b.give_money(creator, stake, "durak_create_refund")
+        return "❌ Не удалось создать комнату, ставка возвращена."
+    await b.record_spend(creator, stake, f"durak_create:{rid}")
+    room = await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=?", (rid,))
+    text, _ = await durak_room_text(b, room)
+    return (text + "\n\nКогда все зайдут — вы (создатель) жмёте «Начать» или: /дурак начать\n"
+            f"Искать комнату: /дурак список (номер №{rid})")
+
+
+async def durak_join(b, rid, uid, password):
+    async with b.durak_locks[rid]:
+        room = await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=?", (rid,))
+        if not room:
+            return "❌ Комнаты с таким номером нет."
+        if room["status"] != "waiting":
+            return f"❌ Комната #{rid} уже не принимает игроков (статус: {room['status']})."
+        players = await _durak_players(b, rid)
+        if uid in players:
+            text, _ = await durak_room_text(b, room)
+            return text
+        mine = await _durak_my_room(b, uid)
+        if mine:
+            return f"❌ Вы уже в комнате №{mine['id']}. Сначала выйдите: /дурак выйти"
+        if len(players) >= room["max_players"]:
+            return "❌ В комнате нет свободных мест."
+        if room["password"] and password != room["password"]:
+            return (f"❌ Комната #{rid} закрыта паролем. Вход: /дурак войти {rid} пароль:<пароль>")
+        u = await b.user(uid)
+        if u["ban_until"] > now():
+            return "❌ Вы в бане и не можете играть."
+        if not await b.spend(uid, room["stake"]):
+            return f"❌ Не хватает мёда: ставка {fm(room['stake'])}, у вас {fm(u['money'])}"
+        seat = len(players) + 1
+        await b.db.x("INSERT INTO pch_durak_players(room_id,user_id,seat,joined) VALUES(?,?,?,?)", (rid, uid, seat, now()))
+        await b.record_spend(uid, room["stake"], f"durak_join:{rid}")
+        text, _ = await durak_room_text(b, await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=?", (rid,)))
+    await b.send(room["peer_id"], f"🃏 {ln(await b.user(uid))} присоединился к комнате #{rid} · ставка {fm(room['stake'])}")
+    return text + "\n\nЖдём старта от создателя. Свои карты и ходы бот пришлёт в личку."
+
+
+async def _durak_cancel_locked(b, room, players):
+    for uid in players:
+        await b.give_money(uid, room["stake"], f"durak_refund:{room['id']}")
+    await b.db.x("UPDATE pch_durak_rooms SET status='cancelled',updated=? WHERE id=?", (now(), room["id"]))
+
+
+async def durak_leave(b, rid, uid):
+    async with b.durak_locks[rid]:
+        room = await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=?", (rid,))
+        if not room:
+            return "❌ Комнаты с таким номером нет."
+        if room["status"] == "playing":
+            return "❌ Во время начавшейся партии выйти нельзя — доиграйте или дождитесь таймаутов (по 3 минуты на ход)."
+        if room["status"] != "waiting":
+            return "❌ Комната уже завершена."
+        players = await _durak_players(b, rid)
+        if uid not in players:
+            return "❌ Вы не в этой комнате."
+        if uid == room["creator"]:
+            await _durak_cancel_locked(b, room, players)
+            refunds, msg = players, f"🚪 Создатель закрыл комнату #{rid} до старта. Ставки всем возвращены."
+        else:
+            await b.db.x("DELETE FROM pch_durak_players WHERE room_id=? AND user_id=?", (rid, uid))
+            await b.give_money(uid, room["stake"], f"durak_refund:{rid}")
+            refunds, msg = [uid], f"🚪 {ln(await b.user(uid))} покинул комнату #{rid}. Ставка возвращена."
+    await b.send(room["peer_id"], msg)
+    for ruid in refunds:
+        if ruid != room["peer_id"]:
+            await b.send(ruid, msg)
+    return msg
+
+
+async def durak_start_room(b, rid, uid):
+    async with b.durak_locks[rid]:
+        room = await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=?", (rid,))
+        if not room:
+            return "❌ Комнаты с таким номером нет."
+        if room["creator"] != uid:
+            return "❌ Игру может начать только создатель комнаты."
+        if room["status"] != "waiting":
+            return "❌ Игра уже не запускается (комната не в ожидании)."
+        players = await _durak_players(b, rid)
+        if len(players) < 2:
+            return "❌ Нужно минимум 2 игрока. Поделитесь номером комнаты: /дурак список"
+        deck = list(range(36))
+        random.shuffle(deck)
+        trump_card = deck[-1]
+        hands = {}
+        for p in players:
+            hands[str(p)] = _d_sorted([deck.pop(0) for _ in range(6)])
+        attacker = random.choice(players)
+        defender = _d_seat_next(players, attacker)
+        state = {"players": players, "hands": hands, "deck": deck, "trump": d_suit(trump_card), "trump_card": trump_card,
+                 "attacker": attacker, "defender": defender, "turn": attacker, "phase": "attack",
+                 "table": [], "queue": [], "out": [], "limit": len(hands[str(defender)]), "ended": False}
+        await b.db.x("UPDATE pch_durak_rooms SET status='playing',updated=? WHERE id=?", (now(), rid))
+        await _durak_save(b, rid, state, now() + DURAK_TURN_SECONDS)
+        ach_extra = ""
+        for p in players:
+            await b.quest_progress(p, "casino")
+            await b.quest_progress(p, "durak")
+            got = await b.grant_ach(p, "durak_play")
+            if p == uid:
+                ach_extra = got
+    names, ln_s = await _durak_names(b, players)
+    event = (f"🃏 Партия началась! Козырь — {d_label(trump_card)} ({DURAK_SUITS[state['trump']]}). "
+             f"⚔️ Атакует {ln_s[attacker]}, 🛡 отбивается {ln_s[defender]}. У каждого по 6 карт, на ход — 3 минуты.")
+    await durak_announce(b, room, state, event, names, ln_s)
+    return event + "\nКарты у каждого — в личке. Ходите кнопками там или командами из помощи: /дурак помощь" + ach_extra
+
+
+def durak_hand_text(state, uid):
+    hand = _d_sorted(_d_hand(state, uid))
+    lines = [f"🃏 Ваши карты (козырь — {DURAK_SUITS[state['trump']]}):"]
+    if not hand:
+        lines.append("Рука пуста.")
+    for i, code in enumerate(hand):
+        lines.append(f"{i + 1}. {d_label(code)}{' ⭐ козырь' if d_suit(code) == state['trump'] else ''}")
+    return "\n".join(lines)
+
+
+def durak_table_text(state, ln_s):
+    lines = [f"♠️ Козырь: {DURAK_SUITS[state['trump']]} · в колоде карт: {len(state['deck'])} (нижняя — козырная)"]
+    if state["table"]:
+        for i, pair in enumerate(state["table"]):
+            lines.append(f"Пара {i + 1}: {d_label(pair['a'])} → {d_label(pair['d']) if pair['d'] is not None else '❓ не побита'}")
+    else:
+        lines.append("Стол пуст.")
+    for uid in state["players"]:
+        role = "вышел" if uid in state["out"] else ("⚔️ атака" if uid == state["attacker"] else ("🛡 защита" if uid == state["defender"] else ""))
+        lines.append(f"• {ln_s.get(uid, '')} — карт: {len(_d_hand(state, uid))} {role}".rstrip())
+    if not state.get("ended"):
+        lines.append(f"🎲 Ход: {ln_s.get(state['turn'], '')} · осталось 3 минуты")
+    return "\n".join(lines)
+
+
+def durak_move_buttons(rid, state, uid):
+    if state.get("ended") or state["turn"] != uid:
+        return None
+    hand = _d_sorted(_d_hand(state, uid))
+    phase = state["phase"]
+    if phase == "attack":
+        playable = hand
+    elif phase == "throw":
+        ranks = {d_rank(p["a"]) for p in state["table"]} | {d_rank(p["d"]) for p in state["table"] if p["d"] is not None}
+        playable = [] if len(state["table"]) >= state.get("limit", 6) else [c for c in hand if d_rank(c) in ranks]
+    elif phase == "defense":
+        playable = [c for c in hand if any(p["d"] is None and d_beats(p["a"], c, state["trump"]) for p in state["table"])]
+    else:
+        playable = []
+    rows = []
+    for i in range(0, len(playable), 3):
+        rows.append([(d_label(c), {"cmd": "dm", "room": rid, "card": c}, "primary") for c in playable[i:i + 3]])
+    if phase == "defense":
+        rows.append([("🃏 Взять карты", {"cmd": "dm", "room": rid, "act": "take"}, "negative")])
+    elif phase == "throw":
+        rows.append([("⏭ Пас / отбой", {"cmd": "dm", "room": rid, "act": "pass"}, "secondary")])
+    return ikb(rows) if rows else None
+
+
+def durak_phase_hint(state, uid, ln_s):
+    if state.get("ended"):
+        return "Партия окончена."
+    if state["turn"] != uid:
+        return f"Сейчас ход {ln_s.get(state['turn'], '')}. Ваши карты — для ориентира, ходить кнопками/командами можно в свой ход."
+    return {"attack": "Ваш ход ⚔️: ходите картой (кнопка или /дурак сходить <номер>).",
+            "defense": "Ваш ход 🛡: бейте карту кнопкой, /дурак бить <номер> или /дурак бить <№пары> <номер>. Нечем бить — /дурак взять.",
+            "throw": "Ваш ход: подкинуть можно ранги со стола (/дурак сходить <номер>) или пас — /дурак пас."}.get(state["phase"], "")
+
+
+async def durak_announce(b, room, state, event, names, ln_s):
+    public = f"🃏 ДУРАК · комната #{room['id']} «{room['title'] or ''}»\n{event}\n━━━━━━━━━━━━━━\n{durak_table_text(state, ln_s)}"
+    await b.send(room["peer_id"], public, img_data=durak_table_image(room, state, names))
+    for uid in state["players"]:
+        if not state.get("ended") and state["turn"] == uid:
+            u = await b.user(uid)
+            txt = (f"🃏 Комната #{room['id']}: {event}\n{durak_phase_hint(state, uid, ln_s)}\n"
+                   f"{durak_hand_text(state, uid)}")
+            await b.send(uid, txt, img_data=durak_hand_image(room, state, uid, u["name"]), ikb=durak_move_buttons(room["id"], state, uid))
+        elif uid != room["peer_id"]:
+            short = f"🃏 Комната #{room['id']}: {event}\n" + ("Партия окончена — смотрите итоги выше." if state.get("ended")
+                                                             else f"Ход: {ln_s.get(state['turn'], '')}.")
+            await b.send(uid, short)
+
+
+async def _durak_payout(b, room, state, ln_s):
+    pot = room["stake"] * len(state["players"])
+    winners = state.get("winners") or []
+    fee = int(pot * 0.05)
+    share = (pot - fee) // max(1, len(winners))
+    lines = [f"💰 Банк {fm(pot)} · комиссия 5% ({fm(fee)}) · каждому вышедшему: {fm(share)}"]
+    ach_any = False
+    for uid in winners:
+        await b.give_money(uid, share, f"durak_win:{room['id']}")
+        await b.quest_progress(uid, "durak_win")
+        if await b.grant_ach(uid, "durak_win"):
+            ach_any = True
+        lines.append(f"🎁 {ln_s.get(uid, '')}: +{fm(share)}")
+    if state.get("loser"):
+        lines.append(f"💀 Дурак: {ln_s.get(state['loser'], '')} — банк не получает")
+    if ach_any:
+        lines.append("🏆 Победители получили достижение «Козырной туз»")
+    await b.db.x("UPDATE pch_durak_rooms SET status='done',updated=? WHERE id=?", (now(), room["id"]))
+    return "\n".join(lines)
+
+
+async def _durak_commit(b, room, state, turn_until, names, ln_s, events):
+    if state.get("ended") and room["status"] == "playing":
+        events.append(await _durak_payout(b, room, state, ln_s))
+    await _durak_save(b, room["id"], state, 0 if state.get("ended") else turn_until)
+
+
+async def durak_do_move(b, rid, uid, action, card=None, target=None):
+    async with b.durak_locks[rid]:
+        room = await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=?", (rid,))
+        if not room or room["status"] != "playing":
+            return "❌ Эта партия не идёт (комната не найдена или уже завершена)."
+        g = await b.db.q1("SELECT * FROM pch_durak_games WHERE room_id=?", (rid,))
+        if not g:
+            return "❌ Состояние партии не найдено."
+        state = json.loads(g["state"])
+        names, ln_s = await _durak_names(b, state["players"])
+        events, turn_until, err = [], g["turn_until"] or 0, None
+        turn_until = _d_process_timeouts(state, turn_until, names, events)
+        if not state.get("ended"):
+            try:
+                _d_apply(state, uid, action or "play", card, target, events, names)
+            except ValueError as e:
+                err = str(e)
+        if err is None and not events:
+            events.append("🃏 Ход сделан")
+        # после успешного хода таймер всегда новый; ошибочная попытка таймер НЕ сбрасывает
+        fresh_turn_until = 0 if state.get("ended") else (now() + DURAK_TURN_SECONDS if err is None else (turn_until or now() + DURAK_TURN_SECONDS))
+        await _durak_commit(b, room, state, fresh_turn_until, names, ln_s, events)
+        need_announce = bool(events) and not err or bool(events)
+        event_text = "\n".join(events)
+    if need_announce and event_text:
+        await durak_announce(b, room, state, event_text, names, ln_s)
+    return (event_text + (f"\n❌ {err}" if err else "")).lstrip("\n")
+
+
+
+async def durak_send_hand(b, rid, uid):
+    room = await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=?", (rid,))
+    if not room:
+        return "❌ Комнаты с таким номером нет."
+    if room["status"] != "playing":
+        text, _ = await durak_room_text(b, room)
+        return text
+    g = await b.db.q1("SELECT * FROM pch_durak_games WHERE room_id=?", (rid,))
+    state = json.loads(g["state"])
+    names, ln_s = await _durak_names(b, state["players"])
+    if uid not in state["players"]:
+        return "❌ Вы не участник этой партии."
+    u = await b.user(uid)
+    txt = (f"🃏 Комната #{rid}\n{durak_phase_hint(state, uid, ln_s)}\n{durak_hand_text(state, uid)}\n"
+           f"⏱ На ход осталось: {fdur(g['turn_until'] - now())}")
+    await b.send(uid, txt, img_data=durak_hand_image(room, state, uid, u["name"]), ikb=durak_move_buttons(rid, state, uid))
+    return f"🃏 Комната #{rid}: карты отправил в личку. {durak_phase_hint(state, uid, ln_s)}"
+
+
+async def durak_tick(b):
+    # истёкшие таймеры ходов
+    for g in await b.db.q("SELECT room_id,turn_until FROM pch_durak_games WHERE turn_until>0 AND turn_until<?", (now(),)):
+        rid = g["room_id"]
+        async with b.durak_locks[rid]:
+            room = await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=? AND status='playing'", (rid,))
+            if not room:
+                continue
+            gg = await b.db.q1("SELECT * FROM pch_durak_games WHERE room_id=?", (rid,))
+            if not gg or not gg["turn_until"] or gg["turn_until"] >= now():
+                continue
+            state = json.loads(gg["state"])
+            names, ln_s = await _durak_names(b, state["players"])
+            events = []
+            turn_until = _d_process_timeouts(state, gg["turn_until"], names, events)
+            await _durak_commit(b, room, state, turn_until, names, ln_s, events)
+        if events:
+            await durak_announce(b, room, state, "\n".join(events), names, ln_s)
+    # комнаты ожидания, которые так и не стартовали за час, — отмена с возвратом
+    for room in await b.db.q("SELECT * FROM pch_durak_rooms WHERE status='waiting' AND created<?", (now() - 3600,)):
+        rid = room["id"]
+        async with b.durak_locks[rid]:
+            room = await b.db.q1("SELECT * FROM pch_durak_rooms WHERE id=? AND status='waiting'", (rid,))
+            if not room:
+                continue
+            players = await _durak_players(b, rid)
+            await _durak_cancel_locked(b, room, players)
+        msg = f"⏳ Комната #{rid} закрыта: за час так и не началась игра. Ставки возвращены."
+        await b.send(room["peer_id"], msg)
+        for uid in players:
+            if uid != room["peer_id"]:
+                await b.send(uid, msg)
+
+
+def durak_help_text():
+    return ("🃏 ДУРАК — правила и команды\n━━━━━━━━━━━━━━\n"
+            "Комната: /дурак создать <ставка> [макс:2-4] [пароль:xxx] [название] · /дурак список [слово] · /дурак войти <№> [пароль:xxx]\n"
+            "Старт (создатель): /дурак начать · Выйти до старта: /дурак выйти (ставка вернётся)\n"
+            "Карты и кнопки ходов бот шлёт каждому в личку, стол — новым фото в чат комнаты после каждого хода.\n"
+            "Ходы (в личке, в свой ход; на каждый — 3 минуты):\n"
+            "• /дурак сходить <номер карты> [или 10♥] — атаковать/подкинуть\n"
+            "• /дурак бить <номер карты> — побить первую подходящую пару; точнее: /дурак бить <№пары> <номер карты>\n"
+            "• /дурак взять — защитник забирает карты со стола\n"
+            "• /дурак пас — пропускает подкидывание (последний пас = отбой)\n"
+            "Правила: не-переводной дурак, 36 карт, по 6 на руках, добор до 6 после боя, "
+            "подкидывать можно ранги со стола и не больше пар, чем было карт у защитника в начале боя. "
+            "Козырь — нижняя карта колоды. Вышедшие без карт делят банк (минус 5%), оставшийся с картами — дурак.")
+
+
+@command("дурак", "durak")
+async def h_durak(b, c):
+    a = c.args
+    sub = a[0].lower() if a else ""
+    rest = a[1:]
+    if sub in ("помощь", "help", "правила"):
+        return await c.reply(durak_help_text())
+    if sub in ("создать", "create", "новая"):
+        if not rest:
+            return await c.reply(durak_create_help())
+        stake = parse_amount(rest[0])
+        if not stake or stake < 100:
+            return await c.reply("❌ Укажите ставку (минимум 100🍯, максимума нет): /дурак создать 5000\n" + durak_create_help())
+        max_players, password, title_parts, got_max = 4, "", [], False
+        i = 1
+        while i < len(rest):
+            tok, low = rest[i], rest[i].lower()
+            if low.startswith("пароль:"):
+                password = tok.split(":", 1)[1].strip()[:20]
+            elif low.startswith(("макс:", "макс=")):
+                try:
+                    max_players = int(low.replace("макс:", "").replace("макс=", ""))
+                    got_max = True
+                except ValueError:
+                    return await c.reply("❌ Максимум игроков — от 2 до 4: макс:3")
+            elif tok.isdigit() and 2 <= int(tok) <= 4 and not got_max and not title_parts:
+                max_players, got_max = int(tok), True
+            else:
+                title_parts = rest[i:]
+                break
+            i += 1
+        if not (2 <= max_players <= 4):
+            return await c.reply("❌ Максимум игроков — от 2 до 4 (колода 36 карт): макс:3")
+        title = " ".join(title_parts).strip()[:40] or f"Дурак на {fm(stake)}"
+        return await c.reply(await durak_create_room(b, c.uid, c.peer, stake, max_players, password, title))
+    if sub in ("список", "комнаты", "list", "поиск"):
+        text, kb = await durak_lobby(b, c.uid, " ".join(rest))
+        return await c.reply(text, ikb=kb)
+    if sub in ("войти", "join", "вход"):
+        if not rest:
+            return await c.reply("Использование: /дурак войти <№ комнаты> [пароль:xxx] · список: /дурак список")
+        password, query_parts = "", []
+        for tok in rest:
+            if tok.lower().startswith("пароль:"):
+                password = tok.split(":", 1)[1].strip()
+            else:
+                query_parts.append(tok)
+        query = " ".join(query_parts).strip()
+        if query.isdigit():
+            return await c.reply(await durak_join(b, int(query), c.uid, password))
+        rows = await b.db.q("SELECT * FROM pch_durak_rooms WHERE status='waiting'")
+        exact = [r for r in rows if (r["title"] or "").lower() == query.lower()]
+        found = exact or [r for r in rows if query.lower() in (r["title"] or "").lower()]
+        if len(found) != 1:
+            return await c.reply("❌ Комната по названию не найдена однозначно. Список: /дурак список")
+        return await c.reply(await durak_join(b, found[0]["id"], c.uid, password))
+    if sub in ("начать", "старт", "start", "выйти", "покинуть", "leave", "закрыть", "отмена", "cancel"):
+        mine = await _durak_my_room(b, c.uid)
+        rid = int(rest[0]) if rest and rest[0].isdigit() else (mine["id"] if mine else 0)
+        if not rid:
+            return await c.reply("❌ У вас нет активной комнаты дурака. Создать: /дурак создать <ставка>")
+        if sub in ("начать", "старт", "start"):
+            return await c.reply(await durak_start_room(b, rid, c.uid))
+        return await c.reply(await durak_leave(b, rid, c.uid))
+    if sub in ("статус", "состояние", "рука", "карты"):
+        mine = await _durak_my_room(b, c.uid)
+        rid = int(rest[0]) if rest and rest[0].isdigit() else (mine["id"] if mine else 0)
+        if not rid:
+            return await c.reply("❌ У вас нет активной комнаты дурака.")
+        return await c.reply(await durak_send_hand(b, rid, c.uid))
+    if sub in ("сходить", "ходить", "бросить", "играть", "бить", "отбить", "взять", "забрать", "пас", "отбой"):
+        mine = await _durak_my_room(b, c.uid)
+        if not mine or mine["status"] != "playing":
+            return await c.reply("❌ Активной партии нет. Комнаты: /дурак список")
+        rid = mine["id"]
+        g = await b.db.q1("SELECT * FROM pch_durak_games WHERE room_id=?", (rid,))
+        state = json.loads(g["state"]) if g else None
+        if sub in ("взять", "забрать"):
+            return await c.reply(await durak_do_move(b, rid, c.uid, "take"))
+        if sub in ("пас", "отбой"):
+            return await c.reply(await durak_do_move(b, rid, c.uid, "pass"))
+        if sub in ("бить", "отбить"):
+            if len(rest) == 1:
+                card = _d_parse_selector(state, c.uid, rest[0]) if state else None
+                return await c.reply(await durak_do_move(b, rid, c.uid, "play", card=card))
+            if len(rest) >= 2 and rest[0].isdigit():
+                card = _d_parse_selector(state, c.uid, rest[1]) if state else None
+                return await c.reply(await durak_do_move(b, rid, c.uid, "play", card=card, target=int(rest[0])))
+            return await c.reply("Использование: /дурак бить <номер карты> или /дурак бить <№пары> <номер карты>")
+        if not rest:
+            return await c.reply("Использование: /дурак сходить <номер карты или карта вида 10♥>")
+        card = _d_parse_selector(state, c.uid, rest[0]) if state else None
+        return await c.reply(await durak_do_move(b, rid, c.uid, "play", card=card))
+    # голый /дурак
+    mine = await _durak_my_room(b, c.uid)
+    if mine:
+        text, _ = await durak_room_text(b, mine)
+        rows_kb = []
+        if mine["status"] == "waiting" and mine["creator"] == c.uid:
+            rows_kb.append([("🚀 Начать игру", {"cmd": "durak_act", "act": "start", "room": mine["id"]}, "positive"),
+                            ("❌ Закрыть", {"cmd": "durak_act", "act": "cancel", "room": mine["id"]}, "negative")])
+        elif mine["status"] == "waiting":
+            rows_kb.append([("🚪 Выйти", {"cmd": "durak_act", "act": "leave", "room": mine["id"]}, "secondary")])
+        elif mine["status"] == "playing":
+            rows_kb.append([("🃏 Мои карты", {"cmd": "durak_act", "act": "status", "room": mine["id"]}, "primary")])
+        return await c.reply(text + "\n\n"
+                             + ("Ходы — кнопками/командами в личке с ботом: /дурак помощь" if mine["status"] == "playing" else ""),
+                             ikb=ikb(rows_kb) if rows_kb else None)
+    text, kb = await durak_lobby(b, c.uid)
+    await c.reply(text, ikb=kb)
+
+
 @command("phototest", "фототест")
 async def h_phototest(b, c):
     if not await b.owner_only(c):
@@ -3328,6 +4339,7 @@ async def main():
         await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8080))).start()
         await bot.setup()
         bot.spawn(bot.notify_loop())
+        bot.spawn(bot.durak_loop())
         if VK_CONFIRM:
             log.info("Режим: Callback API")
             await asyncio.Event().wait()

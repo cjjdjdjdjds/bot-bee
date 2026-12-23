@@ -1,4 +1,0 @@
-{
-  "runtime": "python_web",
-  "startCommand": "python main.py"
-}
