@@ -528,6 +528,7 @@ class Bot:
         s.ready, s.seen = asyncio.Event(), {}
         s.pdates, s.warned, s.fixing = {}, set(), False
         s.media, s.media_off, s.up_lock, s.photo_err = {}, 0.0, asyncio.Lock(), ""
+        s.dyn_media = {}
         s.granting = False
         s.notified, s.pending_broadcast = set(), {}
         s.durak_locks = defaultdict(asyncio.Lock)
@@ -581,23 +582,46 @@ class Bot:
             await s.db.x("INSERT OR REPLACE INTO pch_media(key,att,sig) VALUES(?,?,?)", (key, att, sig))
             return att
 
-    async def photo_bytes(s, data, filename="durak.jpg"):
-        """Загружает свежую сгенерированную картинку (для «Дурака» — каждый ход новый снимок стола)."""
-        if not data or time.time() < s.media_off:
+    async def photo_bytes(s, data, filename="durak.jpg", force=False):
+        """Загружает свежую сгенерированную картинку (для «Дурака» — каждый ход новый снимок стола).
+
+        Картинка кэшируется по хэшу байтов: один и тот же снимок стола не перезаливается
+        для каждого получателя. Ошибка загрузки НЕ отключает фото на 10 минут (раньше один
+        сбой ВК — и за всю партию снимков больше не было): пробуем до 3 раз с новым сервером
+        загрузки, а на следующем ходе — снова.
+        """
+        if not data:
             return None
+        dyn = getattr(s, "dyn_media", None)
+        if dyn is None:
+            dyn = s.dyn_media = {}
+        sig = hashlib.md5(data).hexdigest()
+        if not force and sig in dyn:
+            return dyn[sig]
         async with s.up_lock:
-            try:
-                srv = await s.vk("photos.getMessagesUploadServer")
-                form = aiohttp.FormData()
-                form.add_field("photo", data, filename=filename, content_type="image/jpeg")
-                async with s.http.post(srv["upload_url"], data=form) as r:
-                    up = await r.json(content_type=None)
-                ph = (await s.vk("photos.saveMessagesPhoto", photo=up["photo"], server=up["server"], hash=up["hash"]))[0]
-                return f"photo{ph['owner_id']}_{ph['id']}" + (f"_{ph['access_key']}" if ph.get("access_key") else "")
-            except Exception as e:
-                s.media_off, s.photo_err = time.time() + 600, f"{type(e).__name__}: {e}"
-                log.warning("динамическая картинка не загрузилась (%s). 10 минут шлём без фото", e)
-                return None
+            if not force and sig in dyn:
+                return dyn[sig]
+            for attempt in range(3):
+                try:
+                    srv = await s.vk("photos.getMessagesUploadServer")
+                    form = aiohttp.FormData()
+                    form.add_field("photo", data, filename=filename, content_type="image/jpeg")
+                    async with s.http.post(srv["upload_url"], data=form) as r:
+                        up = await r.json(content_type=None)
+                    if not up or "photo" not in up or "server" not in up or "hash" not in up:
+                        raise RuntimeError(f"странный ответ сервера загрузки: {str(up)[:200]}")
+                    ph = (await s.vk("photos.saveMessagesPhoto", photo=up["photo"], server=up["server"], hash=up["hash"]))[0]
+                    att = f"photo{ph['owner_id']}_{ph['id']}" + (f"_{ph['access_key']}" if ph.get("access_key") else "")
+                    if len(dyn) > 100:
+                        dyn.clear()
+                    dyn[sig] = att
+                    s.photo_err = ""
+                    return att
+                except Exception as e:
+                    s.photo_err = f"{type(e).__name__}: {e}"
+                    log.warning("динамическая картинка: попытка %s не удалась (%s)", attempt + 1, e)
+                    await asyncio.sleep(0.4 * (attempt + 1))
+            return None
 
     async def send(s, peer, text, img=None, kb=None, ikb=None, img_data=None):
         p = dict(peer_id=peer, message=text[:4000], random_id=random.getrandbits(31), disable_mentions=1)
@@ -615,6 +639,7 @@ class Bot:
             att = await s.photo(img)
             if att:
                 p["attachment"] = att
+        dyn_retry = False
         for _ in range(3):
             try:
                 return await s.vk("messages.send", **p)
@@ -624,10 +649,18 @@ class Bot:
                 elif e.code in (7, 900, 901, 902):         # писать этому пользователю нельзя — повтор бесполезен
                     log.warning("send %s: %s", peer, e)
                     return
-                elif "attachment" in p:                    # фото не принято — шлём текст без него
-                    p.pop("attachment")
+                elif "attachment" in p:                    # фото не принято
+                    if img_data and not dyn_retry:         # динамическое фото: перезаливаем свежую копию и повторяем с ней
+                        dyn_retry = True
+                        fresh = await s.photo_bytes(img_data, force=True)
+                        log.warning("send %s: фото не принято (%s), перезалил (%s) и повторяю с новым вложением", peer, e, bool(fresh))
+                        if fresh:
+                            p["attachment"] = fresh
+                            p["random_id"] = random.getrandbits(31)
+                            continue
+                    p.pop("attachment")                    # не помогло — шлём текст без него
                     log.warning("send %s: фото %s не принято (%s)", peer, img, e)
-                    if e.code == 100:                      # вложение недействительно — перезагрузим в следующий раз
+                    if e.code == 100 and img:              # вложение недействительно — перезагрузим в следующий раз
                         s.media.pop(img, None)
                         try:
                             await s.db.x("DELETE FROM pch_media WHERE key=?", (img,))
@@ -3702,11 +3735,22 @@ def durak_table_image(room, state, names):
             for i, pair in enumerate(pairs):
                 x = x0 + i * step
                 draw.text((x + 34, 150), f"№{i + 1}", font=_pil_font(19, True), fill=(255, 255, 255))
-                _draw_card(draw, x, 182, pair["a"])
+                # Атакующая карта — НИЖНЯЯ (фон, ближе к атакующему), отбивающая кладётся
+                # ПОВЕРХ неё сверху-сбоку. Раньше было наоборот: атака оказывалась на
+                # месте отбивающей. Буквы А/З на картах — чтобы не путаться.
+                ax, ay = x, 208
+                dx, dy = x + 24, 176
+                _draw_card(draw, ax, ay, pair["a"])
                 if pair["d"] is not None:
-                    _draw_card(draw, x + 24, 208, pair["d"], gold=(d_suit(pair["d"]) == state["trump"]))
+                    _draw_card(draw, dx, dy, pair["d"], gold=(d_suit(pair["d"]) == state["trump"]))
                 else:
-                    draw.rounded_rectangle([x + 24, 208, x + 116, 336], radius=10, outline=(255, 255, 255), width=2)
+                    draw.rounded_rectangle([dx, dy, dx + 92, dy + 128], radius=10, outline=(255, 255, 255), width=2)
+                for bx, by, badge, fill in ((ax + 72, ay + 112, "АТ", (30, 100, 200)),
+                                            (dx + 72, dy + 112, "ЗА", (200, 60, 40))):
+                    draw.rounded_rectangle([bx - 17, by - 11, bx + 17, by + 11], radius=6,
+                                           fill=fill, outline=(255, 255, 255), width=2)
+                    bb = draw.textbbox((0, 0), badge, font=_pil_font(15, True))
+                    draw.text((bx - (bb[2] - bb[0]) // 2, by - 9), badge, font=_pil_font(15, True), fill=(255, 255, 255))
         else:
             _center_text(draw, 550, 270, "Стол пуст — ждём первого хода", 30, (230, 255, 230))
         _draw_card(draw, 30, 452, state["trump_card"], gold=True)
@@ -4023,17 +4067,23 @@ def durak_phase_hint(state, uid, ln_s):
 
 async def durak_announce(b, room, state, event, names, ln_s):
     public = f"🃏 ДУРАК · комната #{room['id']} «{room['title'] or ''}»\n{event}\n━━━━━━━━━━━━━━\n{durak_table_text(state, ln_s)}"
-    await b.send(room["peer_id"], public, img_data=durak_table_image(room, state, names))
+    table_img = durak_table_image(room, state, names)
+    await b.send(room["peer_id"], public, img_data=table_img)
     for uid in state["players"]:
         if not state.get("ended") and state["turn"] == uid:
             u = await b.user(uid)
             txt = (f"🃏 Комната #{room['id']}: {event}\n{durak_phase_hint(state, uid, ln_s)}\n"
                    f"{durak_hand_text(state, uid)}")
             await b.send(uid, txt, img_data=durak_hand_image(room, state, uid, u["name"]), ikb=durak_move_buttons(room["id"], state, uid))
-        elif uid != room["peer_id"]:
+        elif uid == room["peer_id"]:
+            continue  # комната создана в ЛС этого игрока: общий снимок стола он уже получил выше
+        else:
+            # Раньше тут уходил голый текст — поэтому в личке фото появлялось редко.
+            # Теперь каждый игрок после КАЖДОГО хода получает свежий снимок стола,
+            # а чей сейчас ход — свою руку с кнопками.
             short = f"🃏 Комната #{room['id']}: {event}\n" + ("Партия окончена — смотрите итоги выше." if state.get("ended")
                                                              else f"Ход: {ln_s.get(state['turn'], '')}.")
-            await b.send(uid, short)
+            await b.send(uid, short, img_data=table_img)
 
 
 async def _durak_payout(b, room, state, ln_s):
