@@ -769,6 +769,11 @@ class Bot:
         except Exception:
             pass
         try:
+            if not await s.db.q1("SELECT value FROM pch_meta WHERE key='decree_history_v1'"):
+                s.spawn(s.restore_decrees_history())
+        except Exception:
+            pass
+        try:
             if not s.fixing and not await s.db.q1("SELECT value FROM pch_meta WHERE key='post_suffix_v1'"):
                 s.fixing = True
                 s.spawn(s.fix_all(0, OWNER, mark_key="post_suffix_v1"))
@@ -810,6 +815,68 @@ class Bot:
                     text = text.rstrip() + "…"  # в журнале сохранилось только начало текста
                 await s.db.x("INSERT OR IGNORE INTO pch_decrees(faction_id,num,text,author_id,author_name,ts) VALUES(?,?,?,?,?,?)",
                              (fac["id"], num, text, author_id, author_name, ts))
+
+    async def restore_decrees_history(s):
+        """Полные тексты старых указов из истории бесед. Раньше текст указа писался только
+        в сообщение с фото во все чаты (и в журнал — первые 80 символов), в базу — нет.
+        Ищем ботовские сообщения «📜 УКАЗ №N · [фракция] текст — автор» в истории бесед
+        и догружаем в архив то, что длиннее уже сохранённого. Метка в pch_meta ставится
+        только после полного обхода без ошибок; перезапуск — командой /архивуказов."""
+        peers = [r["peer_id"] for r in await s.db.q("SELECT peer_id FROM chats WHERE peer_id>=2000000000 ORDER BY peer_id")]
+        facs = await s.db.q("SELECT * FROM pch_factions WHERE direction='gov'")
+        by_name = {(f["name"] or "").strip().lower(): f for f in facs}
+        seen = updated = errors = 0
+        for peer in peers:
+            offset = 0
+            while offset <= 2000:
+                try:
+                    r = await s.vk("messages.getHistory", peer_id=peer, count=200, offset=offset)
+                except Exception:
+                    errors += 1
+                    break
+                items = (r or {}).get("items") or []
+                if not items:
+                    break
+                for m in items:
+                    if abs(int(m.get("from_id") or 0)) != VK_ID:
+                        continue
+                    mm = re.match(r"📜 УКАЗ №(\d+) · \[(.*?)\]\s*\n(.*)", m.get("text") or "", re.S)
+                    if not mm:
+                        continue
+                    seen += 1
+                    num = int(mm.group(1))
+                    fname = mm.group(2).strip()
+                    body = mm.group(3).strip()
+                    sender = ""
+                    sm = re.match(r"^(.*?)\n— ([^\n]+)$", body, re.S)
+                    if sm:
+                        body, sender = sm.group(1).strip(), sm.group(2).strip()
+                    fac = by_name.get(fname.lower())
+                    if not fac and len(facs) == 1:
+                        fac = facs[0]
+                    if not fac:
+                        continue
+                    ts = int(m.get("date") or 0)
+                    row = await s.db.q1("SELECT * FROM pch_decrees WHERE faction_id=? AND num=?", (fac["id"], num))
+                    if not row:
+                        await s.db.x("INSERT OR IGNORE INTO pch_decrees(faction_id,num,text,author_id,author_name,ts) VALUES(?,?,?,?,?,?)",
+                                     (fac["id"], num, body, 0, sender, ts))
+                        updated += 1
+                    elif len(body) > len(row.get("text") or ""):
+                        await s.db.x("UPDATE pch_decrees SET text=?, author_name=COALESCE(NULLIF(author_name,''),?), "
+                                     "ts=CASE WHEN COALESCE(ts,0)=0 THEN ? ELSE ts END WHERE faction_id=? AND num=?",
+                                     (body, sender, ts, fac["id"], num))
+                        updated += 1
+                if len(items) < 200:
+                    break
+                offset += 200
+                await asyncio.sleep(0.15)
+        log.info("архив указов: история бесед — найдено %d, обновлено %d, ошибок %d", seen, updated, errors)
+        if errors == 0:
+            try:
+                await s.db.x("INSERT OR REPLACE INTO pch_meta(key,value) VALUES('decree_history_v1',?)", (str(now()),))
+            except Exception:
+                pass
 
     def spawn(s, coro):
         t = asyncio.create_task(coro)
@@ -3996,9 +4063,9 @@ async def h_decree(b, c):
     if not ok:
         return await c.reply("❌ Указы может издавать лидер правительства (ранг 10) и владелец. Архив: /указы")
     if not text:
-        return await c.reply("❗ Издать указ: /указ «текст» (до 150 символов) · Посмотреть по номеру: /указ <номер> · Все указы: /указы")
-    if len(text) > 150:
-        return await c.reply(f"❌ Текст указа слишком длинный: {len(text)} символов. Максимум — 150, сократите текст.")
+        return await c.reply("❗ Издать указ: /указ «текст» (до 300 символов) · Посмотреть по номеру: /указ <номер> · Все указы: /указы")
+    if len(text) > 300:
+        return await c.reply(f"❌ Текст указа слишком длинный: {len(text)} символов. Максимум — 300, сократите текст.")
     sender = (c.u or {}).get("name") or (await b.user(c.uid))["name"]
     await b.db.x("UPDATE pch_factions SET decree_count=COALESCE(decree_count,0)+1,updated=? WHERE id=?",
                  (now(), fac["id"]))
@@ -4011,6 +4078,15 @@ async def h_decree(b, c):
     b.spawn(gov_broadcast(b, msg, img_data=img))
     await b.log_a(c.uid, "decree", fac["id"], f"указ №{number}: {text[:80]}")
     return await c.reply(f"✅ Указ №{number} с фото уходит во все чаты и лички. Архив: /указы")
+
+
+@command("архивуказов")
+async def h_decree_archive(b, c):
+    """Владелец: повторно просканировать историю бесед и догрузить тексты старых указов."""
+    if c.uid != OWNER:
+        return await c.reply("❌ Команда только для владельца бота.")
+    b.spawn(b.restore_decrees_history())
+    return await c.reply("🔎 Сканирую историю бесед в поисках старых указов. Когда найду — тексты появятся в /указ <номер> и /указы.")
 
 
 @command("указы", "decrees", "ukazy")
