@@ -212,6 +212,8 @@ SCHEMA = [
     """CREATE INDEX IF NOT EXISTS idx_durak_players_user ON pch_durak_players(user_id)""",
     """CREATE TABLE IF NOT EXISTS pch_durak_games(room_id INTEGER PRIMARY KEY, state TEXT,
        turn_until INTEGER DEFAULT 0, updated INTEGER)""",
+    """CREATE TABLE IF NOT EXISTS pch_seasons(id INTEGER PRIMARY KEY,
+       started_by INTEGER DEFAULT 0, started_at INTEGER DEFAULT 0)""",
 ]
 
 
@@ -409,6 +411,7 @@ HELP = """🐝 ПЧЕЛКА · РП-экономика ВКонтакте
 🏴 /клан — кланы, казна и битвы кланов
 ⚔️ /дуэль @user <ставка> — личный бой (с 3 уровня)
 ⭐ /вип — привилегии · /престиж — звезда за эндгейм-мёд (с 25 уровня)
+🗓 /сезон — текущий сезон · /сезон инфо — подробно о сезоне
 ━━━━━━━━━━━━━━
 🎁 Лайк на пост сообщества — +20 000🍯, комментарий — +5 000🍯 (посты младше 4 дней, раз на пост)
 🤝 /партнёрка — 100 000🍯 обоим сразу и ещё 400 000🍯, когда друг дойдёт до 5 уровня
@@ -532,6 +535,7 @@ class Bot:
         s.granting = False
         s.notified, s.pending_broadcast = set(), {}
         s.durak_locks = defaultdict(asyncio.Lock)
+        s.season_lock = asyncio.Lock()
 
     # ── VK API ──
     async def vk(s, method, **p):
@@ -1316,6 +1320,16 @@ class Bot:
                     await answer("❌ Рассылка отменена")
                     await edit("❌ Рассылка отменена.")
                 return
+            if cmd == "season":
+                if pl.get("act") != "start":
+                    return await answer("Неизвестное действие")
+                if uid != OWNER:
+                    return await answer("⛔ Новый сезон может начать только владелец")
+                n = await season_start_reset(s, uid)
+                s.spawn(season_announce(s, n))
+                await answer(f"🎉 Сезон {n} начался!")
+                return await edit(f"🎉 Сезон {n} начался!\nВсе аккаунты, бизнесы и кланы сброшены. "
+                                  "Уровень каждого игрока сохранён. Оповещение уходит во все чаты и лички.")
             if cmd == "act":
                 act = pl.get("act")
                 if act == "bonus":
@@ -2215,6 +2229,8 @@ OWNER_HELP = [
     "/roles — роли и права", "/newrole <имя> <права через запятую|all> — создать роль",
     "/roleperm <роль> +ban -mute — изменить права роли", "/delrole <роль> — удалить роль",
     "/setadmin @user <роль> — назначить админа бота", "/deladmin @user — снять админку", "/admins — список админов",
+    "/сезон · /сезон инфо — текущий сезон",
+    "/сезон начать — ТОЛЬКО ВЛАДЕЛЕЦ: новый сезон, сброс всех аккаунтов/бизнесов/кланов (уровень сохраняется), оповещение во все чаты и лички",
 ]
 
 
@@ -2423,6 +2439,116 @@ async def h_broadcast(b, c):
     await c.reply(f"📢 Рассылка во все чаты: беседы — {len(b.chats)}, лички (кто писал боту) — {n_pm}\n"
                   f"━━━━━━━━━━━━━━\n{c.raw}\n"
                   f"━━━━━━━━━━━━━━\nНажмите «Отправить» — действие нельзя будет отменить.", ikb=kb)
+
+
+# ── Сезоны ──
+SEASON_WIPE_TABLES = ("biz", "assets", "pch_inventory", "pch_worn", "rewards", "pch_ledger",
+                      "pch_ach", "pch_quests", "pch_duels", "pch_durak_games",
+                      "pch_durak_players", "pch_durak_rooms", "clans")
+
+
+async def season_current(b):
+    """Текущий сезон: последняя строка pch_seasons; если таблицы ещё нет записей — сезон 1."""
+    row = await b.db.q1("SELECT id,started_by,started_at FROM pch_seasons ORDER BY id DESC LIMIT 1")
+    if row:
+        return int(row["id"] or 1), int(row["started_by"] or 0), int(row["started_at"] or 0)
+    return 1, 0, 0
+
+
+async def season_info_text(b):
+    n, by, ts = await season_current(b)
+    users_n = (await b.db.q1("SELECT COUNT(*) n FROM users"))["n"]
+    pm_n = (await b.db.q1("SELECT COUNT(*) n FROM users WHERE started=1"))["n"]
+    chat_peers = set(getattr(b, "chats", set()) or set())
+    chat_peers.update(r["peer_id"] for r in await b.db.q("SELECT peer_id FROM chats"))
+    lines = [f"🗓 СЕЗОН {n}", "━━━━━━━━━━━━━━",
+             f"📅 Начался: {dt(ts)[:16] if ts else 'исторический первый сезон'}",
+             f"👥 Игроков: {users_n} · 💬 Бесед: {len(chat_peers)} · 📨 Личек для оповещения: {pm_n}"]
+    if by:
+        try:
+            u = await b.user(by)
+            lines.append(f"🚀 Запустил: {u['name'] or f'id{by}'}")
+        except Exception:
+            lines.append(f"🚀 Запустил: id{by}")
+    lines += ["",
+              f"В новом сезоне обнуляются деньги (снова {fm(START_MONEY)}), бизнесы, имущество, одежда, "
+              "VIP, престиж, кланы, дуэли, задания, достижения и история. Уровень игрока (опыт) сохраняется."]
+    return "\n".join(lines)
+
+
+async def season_start_reset(b, owner_id):
+    """Запускает следующий сезон: полный сброс аккаунтов/бизнесов/кланов, кроме уровня (xp)."""
+    lock = getattr(b, "season_lock", None)
+    if lock is None:
+        lock = b.season_lock = asyncio.Lock()
+    async with lock:
+        cur, _, _ = await season_current(b)
+        n = cur + 1
+        # xp НЕ трогаем — уровень игрока сохраняется. started тоже сохраняем, иначе
+        # оповещение о новом сезоне не дойдёт в лички. Баны/муты — не игровая прогрессия, их не сбрасываем.
+        await b.db.x(
+            "UPDATE users SET money=?, vip_until=0, last_bonus=0, streak=0, last_work=0, "
+            "clan_id=0, ref_by=0, refs=0, prestige=0, ref_paid=0, last_duel=0", (START_MONEY,))
+        for t in SEASON_WIPE_TABLES:
+            await b.db.x(f"DELETE FROM {t}")
+        notified = getattr(b, "notified", None)
+        if notified is not None:
+            notified.clear()
+        await b.db.x("INSERT OR REPLACE INTO pch_seasons(id,started_by,started_at) VALUES(?,?,?)",
+                     (n, owner_id, now()))
+        await b.log_a(owner_id, "season_start", 0, f"сезон {n}")
+        return n
+
+
+async def season_announce(b, n):
+    """«Сезон N начался!» — во все известные беседы и в лички всем, кто запускал бота."""
+    text = (f"🎉 Сезон {n} начался!\n"
+            "Все аккаунты, бизнесы и кланы сброшены. Уровень каждого игрока сохранён.")
+    sent_chats = sent_pm = failed = 0
+    peers = set(getattr(b, "chats", set()) or set())
+    try:
+        peers.update(r["peer_id"] for r in await b.db.q("SELECT peer_id FROM chats"))
+    except Exception:
+        pass
+    for peer in sorted(peers):
+        if await b.send(peer, text):
+            sent_chats += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.12)
+    for r in await b.db.q("SELECT id FROM users WHERE started=1 ORDER BY id"):
+        if await b.send(r["id"], text):
+            sent_pm += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.25)  # бережём лимиты ВК на отправку в лички
+    return sent_chats, sent_pm, failed
+
+
+@command("сезон", "season", "seasons")
+async def h_season(b, c):
+    sub = c.args[0].lower() if c.args else ""
+    if sub in ("начать", "старт", "start", "new", "новый", "запустить"):
+        if not await b.owner_only(c):
+            return
+        n = await season_start_reset(b, c.uid)
+        b.spawn(season_announce(b, n))
+        return await c.reply(f"✅ Сезон {n} начался! Все аккаунты, бизнесы и кланы сброшены, "
+                             f"уровень игроков сохранён. Оповещение «Сезон {n} начался!» уходит во все чаты и лички.")
+    if sub in ("", "инфо", "info", "статус", "текущий"):
+        text = await season_info_text(b)
+        if c.uid == OWNER:
+            kb = ikb([[("🚀 Начать новый сезон", {"cmd": "season", "act": "start"}, "negative")]])
+            text += "\n\n👑 Владелец: кнопка ниже или /сезон начать — полный сброс сезона."
+            return await c.reply(text, ikb=kb)
+        return await c.reply(text)
+    if sub == "помощь":
+        return await c.reply("🗓 СЕЗОНЫ\n"
+                             "/сезон — текущий сезон\n"
+                             "/сезон инфо — подробно о сезоне\n"
+                             "/сезон начать — только владелец: запустить новый сезон, "
+                             "сбросить всех (уровень сохраняется) и оповестить все чаты и лички")
+    return await c.reply("Использование: /сезон · /сезон инфо · /сезон начать (только владелец)")
 
 
 @command("alog", "журнал")
