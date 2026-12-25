@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Законы Республики Пчёлка — Конституция и уставы фракций</title>
+<meta name="description" content="Конституция Республики Пчёлка и уставы фракций: Правительства, полиции, больницы и новостной программы. Играть в бота «Пчёлка» в VK.">
+<meta name="theme-color" content="#faf7f1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%90%9D%3C/text%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=PT+Serif:ital,wght@0,400;0,700;1,400;1,700&family=PT+Sans:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <a class="wordmark" href="#top">
+    <svg viewBox="0 0 32 32" class="bee" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <ellipse cx="9" cy="10" rx="5.5" ry="3" transform="rotate(-25 9 10)"/>
+      <ellipse cx="23" cy="10" rx="5.5" ry="3" transform="rotate(25 23 10)"/>
+      <ellipse cx="16" cy="19" rx="7" ry="9"/>
+      <path d="M9.8 16.5h12.4M10.6 21.5h10.8"/>
+      <path d="M13.5 10Q12 6.5 9.5 5.5M18.5 10Q20 6.5 22.5 5.5"/>
+      <circle cx="16" cy="12.2" r="3.1"/>
+    </svg>
+    <span>Пчёлка</span>
+  </a>
+  <nav class="topnav" id="navTabs" aria-label="Документы"></nav>
+  <a class="vk-link" href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">Бот в VK ↗</a>
+</header>
+
+<div class="page" id="top">
+
+  <div class="masthead">
+    <p class="mast-eyebrow">Республика Пчёлка · Официальное опубликование</p>
+    <h1>Законы и уставы</h1>
+    <p class="mast-sub">Конституция и уставы фракций государства: Правительства, полиции, больницы и новостной программы.</p>
+    <p class="mast-meta">Пять документов · <span id="statArticles">107</span> статей · Играть: <a href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">vk.ru/bee.gamebot</a></p>
+  </div>
+
+  <nav class="index" id="docIndex" aria-label="Все документы"></nav>
+
+  <main class="doc" id="docView">
+    <p class="doc-kicker" id="docKicker"></p>
+    <h2 class="doc-title" id="docTitle"></h2>
+    <p class="doc-desc" id="docDesc"></p>
+    <p class="doc-meta" id="docMeta"></p>
+
+    <div class="search-row">
+      <label>Поиск по статьям
+        <input id="searchInput" type="search" placeholder="например, розыск или налог" aria-label="Поиск по статьям текущего документа">
+      </label>
+    </div>
+
+    <nav class="doc-toc" id="toc" aria-label="Главы документа"></nav>
+
+    <div id="content">
+      <p class="loading">Загружаем документы…</p>
+    </div>
+
+    <div class="empty" id="emptySearch" hidden>
+      <p>Ничего не найдено.</p>
+      <button type="button" id="clearSearch">Сбросить поиск</button>
+    </div>
+  </main>
+
+  <footer>
+    <svg viewBox="0 0 32 32" class="bee" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <ellipse cx="9" cy="10" rx="5.5" ry="3" transform="rotate(-25 9 10)"/>
+      <ellipse cx="23" cy="10" rx="5.5" ry="3" transform="rotate(25 23 10)"/>
+      <ellipse cx="16" cy="19" rx="7" ry="9"/>
+      <path d="M9.8 16.5h12.4M10.6 21.5h10.8"/>
+      <path d="M13.5 10Q12 6.5 9.5 5.5M18.5 10Q20 6.5 22.5 5.5"/>
+      <circle cx="16" cy="12.2" r="3.1"/>
+    </svg>
+    <p>Республика Пчёлка — ролевое государство сообщества бота «Пчёлка» в VK.</p>
+    <p><a href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">vk.ru/bee.gamebot</a></p>
+  </footer>
+
+</div>
+
+<noscript><p style="text-align:center;padding:20px">Для чтения законов включите JavaScript или откройте бота в VK: https://vk.ru/bee.gamebot</p></noscript>
+<script src="app.js"></script>
+</body>
+</html>
