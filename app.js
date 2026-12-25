@@ -3,29 +3,14 @@
 
 const VK_URL = 'https://vk.ru/bee.gamebot';
 
-const ICONS = {
-  doc: '<path d="M14 2.5H7a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7.5z"/><path d="M14 2.5v5h5"/><path d="M8.5 13h7M8.5 16.5h5"/>',
-  gov: '<path d="M12 3l9 5H3z"/><path d="M5.5 10.5v6M10 10.5v6M14 10.5v6M18.5 10.5v6"/><path d="M3.5 19.5h17"/>',
-  shield: '<path d="M12 3l7 2.8V12c0 4.6-3 7.7-7 9-4-1.3-7-4.4-7-9V5.8z"/><path d="M9 11.8l2 2 4-4.3"/>',
-  cross: '<rect x="4" y="4" width="16" height="16" rx="4.5"/><path d="M12 8.5v7M8.5 12h7"/>',
-  press: '<rect x="3.5" y="5" width="15" height="14" rx="2"/><path d="M18.5 10H21v7a2 2 0 0 1-2 2h-.5"/><path d="M7 9.5h8M7 13h8M7 16.5h5"/>'
-};
-function icon(name) {
-  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || ICONS.doc) + '</svg>';
-}
-
 const DOCS = [
-  { id: 'constitution', file: 'zakons.txt',     tab: 'Конституция',  name: 'Конституция Республики Пчёлка', kicker: 'Основной закон',            icon: 'doc',
-    desc: 'Высшая юридическая сила: основы строя, права и обязанности граждан, полномочия всех фракций и пределы власти.' },
-  { id: 'gov',          file: 'pravo_ustav.txt', tab: 'Правительство', name: 'Устав Правительства',           kicker: 'Государственное управление', icon: 'gov',
-    desc: 'Указы и их нумерация, государственные новости, налоги до 25%, сбор в казну и амнистия.' },
-  { id: 'police',       file: 'police_ustav.txt', tab: 'Полиция',     name: 'Устав полиции',                 kicker: 'Правоохранительные органы',  icon: 'shield',
-    desc: 'Розыск от 1 до 5 звёзд, планшет, сцена задержания, тюрьма, штрафы и досрочное освобождение.' },
-  { id: 'hospital',     file: 'bol_ustav.txt',    tab: 'Больница',    name: 'Устав больницы',                kicker: 'Здравоохранение',            icon: 'cross',
-    desc: 'Права пациента, врачебная тайна, триаж и экстренная помощь — независимо от статуса и розыска.' },
-  { id: 'media',        file: 'smi_ustav.txt',    tab: 'СМИ',         name: 'Устав новостной программы',     kicker: 'Средства массовой информации', icon: 'press',
-    desc: 'Новости и срочные эфиры: проверка сведений, опровержения и журналистская этика.' }
+  { id: 'constitution', file: 'zakons.txt',      tab: 'Конституция',   name: 'Конституция Республики Пчёлка', kicker: 'Основной закон',             desc: 'Высшая юридическая сила: основы строя, права и обязанности граждан, полномочия всех фракций и пределы власти.' },
+  { id: 'gov',          file: 'pravo_ustav.txt', tab: 'Правительство', name: 'Устав Правительства',           kicker: 'Государственное управление', desc: 'Указы и их нумерация, государственные новости, налоги до 25%, сбор в казну и амнистия.' },
+  { id: 'police',       file: 'police_ustav.txt', tab: 'Полиция',      name: 'Устав полиции',                 kicker: 'Правоохранительные органы',  desc: 'Розыск от 1 до 5 звёзд, планшет, сцена задержания, тюрьма, штрафы и досрочное освобождение.' },
+  { id: 'hospital',     file: 'bol_ustav.txt',    tab: 'Больница',     name: 'Устав больницы',                kicker: 'Здравоохранение',            desc: 'Права пациента, врачебная тайна, триаж и экстренная помощь — независимо от статуса и розыска.' },
+  { id: 'media',        file: 'smi_ustav.txt',    tab: 'СМИ',          name: 'Устав новостной программы',     kicker: 'Средства массовой информации', desc: 'Новости и срочные эфиры: проверка сведений, опровержения и журналистская этика.' }
 ];
+const ROMAN = ['I', 'II', 'III', 'IV', 'V'];
 
 /* ── Чистые функции: текст → главы/статьи ─────────────────────────────── */
 function esc(s) {
@@ -122,9 +107,6 @@ function splitChapterTitle(t) {
 }
 function itemHTML(t) {
   const m = t.match(/^(.{1,48}?)\s[—–]\s(.+)$/);
-  if (m && !/[.!?]\s/.test(m[1]) && !/^\d/.test(m[1].split(' ').slice(-1)[0] || '')) {
-    return '<strong>' + esc(m[1]) + '</strong> — ' + rich(m[2]);
-  }
   if (m && !/[.!?]\s/.test(m[1])) return '<strong>' + esc(m[1]) + '</strong> — ' + rich(m[2]);
   return rich(t);
 }
@@ -136,15 +118,19 @@ function segmentsHTML(segments) {
   });
   return h;
 }
+/* Статья выводится как в настоящих сводах законов: «Статья 7. Текст…» с продолжения абзаца. */
 function articleHTML(art) {
   let segs = art.segments, title = '';
   if (segs.length > 1 && segs[0].type === 'p' && segs[0].text.endsWith(':') && segs[0].text.length <= 140) {
     title = segs[0].text.slice(0, -1);
     segs = segs.slice(1);
   }
-  return '<div class="article-tag">Статья ' + esc(art.num) + '</div>'
-    + (title ? '<div class="article-title">' + rich(title) + '</div>' : '')
-    + segmentsHTML(segs);
+  const no = '<span class="art-no">Статья ' + esc(art.num) + '.</span> ';
+  if (title) return '<p>' + no + rich(title) + ':</p>' + segmentsHTML(segs);
+  if (segs.length && segs[0].type === 'p') {
+    return '<p>' + no + rich(segs[0].text) + '</p>' + segmentsHTML(segs.slice(1));
+  }
+  return '<p>' + no + '</p>' + segmentsHTML(segs);
 }
 function articleText(art) {
   const parts = ['Статья ' + art.num];
@@ -159,23 +145,18 @@ function articleText(art) {
 const parsed = {};
 let currentId = null;
 let els = {};
-let revealIO = null, spyIO = null;
 
 function docById(id) { return DOCS.find((d) => d.id === id) || DOCS[0]; }
 
 function renderDoc(meta, doc) {
   const total = countArticles(doc);
-  const filled = doc.chapters.filter((c) => c.articles.length || c.segments.length);
-  const nCh = filled.filter((c) => c.articles.length).length;
+  const nCh = doc.chapters.filter((c) => c.articles.length).length;
 
-  els.docIcon.innerHTML = icon(meta.icon);
   els.docKicker.textContent = meta.kicker;
   els.docTitle.textContent = meta.name;
   els.docDesc.textContent = meta.desc;
-  els.docMeta.innerHTML =
-    '<span class="chip">' + total + ' ' + plural(total, ['статья', 'статьи', 'статей']) + '</span>'
-    + (nCh ? '<span class="chip">' + nCh + ' ' + plural(nCh, ['глава', 'главы', 'глав']) + '</span>' : '')
-    + '<span class="chip">Ранги 0–10</span>';
+  els.docMeta.textContent = total + ' ' + plural(total, ['статья', 'статьи', 'статей'])
+    + (nCh ? ' · ' + nCh + ' ' + plural(nCh, ['глава', 'главы', 'глав']) : '');
 
   let html = '', tocHtml = '';
   doc.chapters.forEach((ch, ci) => {
@@ -184,41 +165,23 @@ function renderDoc(meta, doc) {
     const st = splitChapterTitle(ch.title);
     const cid = 'ch-' + ci;
     if (ch.title) {
-      tocHtml += '<a href="#' + cid + '" data-ch="' + cid + '">'
-        + (st.roman ? '<span class="rn">' + esc(st.roman) + '</span>' : '') + esc(st.title) + '</a>';
+      tocHtml += '<a href="#' + cid + '" data-ch="' + cid + '">' + esc(st.title) + '</a>';
     }
-    html += '<section class="chapter reveal" id="' + cid + '">';
+    html += '<section class="chapter" id="' + cid + '">';
     if (ch.title) {
-      html += '<div class="chapter-head">'
-        + (st.eyebrow ? '<p class="chapter-eyebrow">' + esc(st.eyebrow) + '</p>' : '')
-        + '<h3>' + esc(st.title) + '</h3><div class="ch-rule"></div></div>';
+      html += '<h3 class="chapter-title">'
+        + (st.eyebrow ? '<span class="ch-eyebrow">' + esc(st.eyebrow) + '</span>' : '')
+        + '<span class="ch-name">' + esc(st.title) + '</span></h3>';
     }
     if (hasIntro) html += '<div class="chapter-intro">' + segmentsHTML(ch.segments) + '</div>';
     ch.articles.forEach((art) => {
-      html += '<article class="article reveal" data-search="' + esc(articleText(art)) + '">' + articleHTML(art) + '</article>';
+      html += '<div class="article" data-search="' + esc(articleText(art)) + '">' + articleHTML(art) + '</div>';
     });
     html += '</section>';
   });
 
   els.content.innerHTML = html;
   els.toc.innerHTML = tocHtml;
-
-  /* Плавное появление и подсветка активного раздела в содержании */
-  if (revealIO) revealIO.disconnect();
-  revealIO = new IntersectionObserver((entries) => {
-    entries.forEach((e) => { if (e.isIntersecting) { e.target.classList.add('in'); revealIO.unobserve(e.target); } });
-  }, { threshold: 0.06, rootMargin: '0px 0px -5% 0px' });
-  els.content.querySelectorAll('.reveal').forEach((el) => revealIO.observe(el));
-
-  if (spyIO) spyIO.disconnect();
-  spyIO = new IntersectionObserver((entries) => {
-    entries.forEach((e) => {
-      if (e.isIntersecting) {
-        els.toc.querySelectorAll('a').forEach((a) => a.classList.toggle('active', a.dataset.ch === e.target.id));
-      }
-    });
-  }, { rootMargin: '-25% 0px -65% 0px' });
-  els.content.querySelectorAll('.chapter[id]').forEach((s) => spyIO.observe(s));
 }
 
 function applyFilter(qRaw) {
@@ -246,14 +209,13 @@ function applyFilter(qRaw) {
 async function selectDoc(id, scroll) {
   const meta = docById(id);
   currentId = meta.id;
-  document.querySelectorAll('.doctab').forEach((b) => b.classList.toggle('active', b.dataset.doc === meta.id));
-  document.querySelectorAll('.doc-card').forEach((b) => b.classList.toggle('active', b.dataset.doc === meta.id));
+  document.querySelectorAll('.doctab, .idx-row').forEach((b) => b.classList.toggle('active', b.dataset.doc === meta.id));
   els.searchInput.value = '';
   els.emptySearch.hidden = true;
   try { history.replaceState(null, '', '#' + meta.id); } catch (e) { /* file:// */ }
 
   if (!parsed[meta.id]) {
-    els.content.innerHTML = '<div class="loading">Загружаем документ…</div>';
+    els.content.innerHTML = '<p class="loading">Загружаем документ…</p>';
     els.toc.innerHTML = '';
     try {
       const r = await fetch(meta.file);
@@ -261,49 +223,44 @@ async function selectDoc(id, scroll) {
       parsed[meta.id] = parseDoc(await r.text());
     } catch (e) {
       els.content.innerHTML = '<div class="empty"><p>Не удалось загрузить документ «' + esc(meta.name) + '». Попробуйте открыть страницу через веб-сервер.</p>'
-        + '<p style="margin-top:14px"><a class="btn btn-gold btn-sm" href="' + VK_URL + '" target="_blank" rel="noopener">Открыть бота в VK ↗</a></p></div>';
+        + '<p style="margin-top:10px"><a href="' + VK_URL + '" target="_blank" rel="noopener">Бот «Пчёлка» в VK</a></p></div>';
       return;
     }
   }
   renderDoc(meta, parsed[meta.id]);
-  if (scroll) els.docs.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (scroll) els.docView.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 function init() {
   els = {
     navTabs: document.getElementById('navTabs'),
-    docCards: document.getElementById('docCards'),
-    docIcon: document.getElementById('docIcon'),
+    docIndex: document.getElementById('docIndex'),
     docKicker: document.getElementById('docKicker'),
     docTitle: document.getElementById('docTitle'),
     docDesc: document.getElementById('docDesc'),
     docMeta: document.getElementById('docMeta'),
     toc: document.getElementById('toc'),
     content: document.getElementById('content'),
-    docs: document.getElementById('docs'),
+    docView: document.getElementById('docView'),
     searchInput: document.getElementById('searchInput'),
     emptySearch: document.getElementById('emptySearch'),
-    statArticles: document.getElementById('statArticles'),
-    progress: document.getElementById('progress')
+    statArticles: document.getElementById('statArticles')
   };
 
-  DOCS.forEach((d) => {
+  DOCS.forEach((d, i) => {
     const tab = document.createElement('button');
     tab.type = 'button'; tab.className = 'doctab'; tab.dataset.doc = d.id; tab.textContent = d.tab;
     tab.addEventListener('click', () => selectDoc(d.id, true));
     els.navTabs.appendChild(tab);
 
-    const card = document.createElement('button');
-    card.type = 'button'; card.className = 'doc-card'; card.dataset.doc = d.id;
-    card.innerHTML = '<div class="card-icon">' + icon(d.icon) + '</div><h3>' + esc(d.name) + '</h3><p>' + esc(d.desc) + '</p>'
-      + '<span class="card-count" id="count-' + d.id + '">…</span>';
-    card.addEventListener('click', () => selectDoc(d.id, true));
-    els.docCards.appendChild(card);
-
-    const fl = document.createElement('button');
-    fl.type = 'button'; fl.textContent = d.tab;
-    fl.addEventListener('click', () => selectDoc(d.id, true));
-    document.getElementById('footerLinks').appendChild(fl);
+    const row = document.createElement('button');
+    row.type = 'button'; row.className = 'idx-row'; row.dataset.doc = d.id;
+    row.innerHTML = '<span class="idx-no">' + ROMAN[i] + '.</span>'
+      + '<span class="idx-main"><span class="idx-name">' + esc(d.name) + '</span>'
+      + '<span class="idx-desc">' + esc(d.desc) + '</span></span>'
+      + '<span class="idx-count" id="count-' + d.id + '"></span>';
+    row.addEventListener('click', () => selectDoc(d.id, true));
+    els.docIndex.appendChild(row);
   });
 
   els.searchInput.addEventListener('input', () => applyFilter(els.searchInput.value));
@@ -311,11 +268,14 @@ function init() {
     els.searchInput.value = ''; applyFilter(''); els.searchInput.focus();
   });
 
-  window.addEventListener('scroll', () => {
-    const h = document.documentElement;
-    const max = h.scrollHeight - h.clientHeight;
-    els.progress.style.width = (max > 0 ? (h.scrollTop / max) * 100 : 0) + '%';
-  }, { passive: true });
+  /* Переходы по главам внутри документа — без смены «адреса документа» в хэше */
+  els.toc.addEventListener('click', (e) => {
+    const a = e.target.closest('a[data-ch]');
+    if (!a) return;
+    e.preventDefault();
+    const target = document.getElementById(a.dataset.ch);
+    if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
 
   /* Загружаем все документы для счётчиков и мгновенных переключений */
   Promise.all(DOCS.map(async (d) => {

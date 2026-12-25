@@ -5,168 +5,82 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Законы Республики Пчёлка — Конституция и уставы фракций</title>
 <meta name="description" content="Конституция Республики Пчёлка и уставы фракций: Правительства, полиции, больницы и новостной программы. Играть в бота «Пчёлка» в VK.">
-<meta name="theme-color" content="#0d0b08">
+<meta name="theme-color" content="#faf7f1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%90%9D%3C/text%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Playfair+Display:ital,wght@0,500;0,600;0,700;0,800;1,500;1,600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=PT+Serif:ital,wght@0,400;0,700;1,400;1,700&family=PT+Sans:wght@400;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="progress" id="progress"></div>
 
-<header class="nav">
-  <a class="brand" href="#top" aria-label="Республика Пчёлка — наверх">
-    <svg viewBox="0 0 48 48" class="bee-mini" aria-hidden="true">
-      <defs><clipPath id="beeClipN"><ellipse cx="24" cy="29" rx="10.5" ry="13.5"/></clipPath></defs>
-      <ellipse cx="13" cy="16" rx="8.5" ry="4.8" transform="rotate(-27 13 16)" fill="rgba(243,235,215,.22)" stroke="#d9a441" stroke-width="1.5"/>
-      <ellipse cx="35" cy="16" rx="8.5" ry="4.8" transform="rotate(27 35 16)" fill="rgba(243,235,215,.22)" stroke="#d9a441" stroke-width="1.5"/>
-      <path d="M20 18 Q16 10 9 8" fill="none" stroke="#d9a441" stroke-width="1.6" stroke-linecap="round"/>
-      <path d="M28 18 Q32 10 39 8" fill="none" stroke="#d9a441" stroke-width="1.6" stroke-linecap="round"/>
-      <circle cx="8" cy="8" r="2" fill="#d9a441"/><circle cx="40" cy="8" r="2" fill="#d9a441"/>
-      <ellipse cx="24" cy="29" rx="10.5" ry="13.5" fill="#1d160b" stroke="#d9a441" stroke-width="1.9"/>
-      <g clip-path="url(#beeClipN)" fill="#d9a441"><rect x="12" y="26" width="24" height="3.6"/><rect x="12" y="33" width="24" height="3.6"/></g>
-      <circle cx="24" cy="17.5" r="6" fill="#1d160b" stroke="#d9a441" stroke-width="1.8"/>
-      <circle cx="21.8" cy="16.8" r="1" fill="#f3d27a"/><circle cx="26.2" cy="16.8" r="1" fill="#f3d27a"/>
-      <path d="M21 42.5 L27 42.5 L24 47 Z" fill="#d9a441"/>
+<header class="top">
+  <a class="wordmark" href="#top">
+    <svg viewBox="0 0 32 32" class="bee" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <ellipse cx="9" cy="10" rx="5.5" ry="3" transform="rotate(-25 9 10)"/>
+      <ellipse cx="23" cy="10" rx="5.5" ry="3" transform="rotate(25 23 10)"/>
+      <ellipse cx="16" cy="19" rx="7" ry="9"/>
+      <path d="M9.8 16.5h12.4M10.6 21.5h10.8"/>
+      <path d="M13.5 10Q12 6.5 9.5 5.5M18.5 10Q20 6.5 22.5 5.5"/>
+      <circle cx="16" cy="12.2" r="3.1"/>
     </svg>
-    <span class="brand-text"><b>Пчёлка</b><i>Законы Республики</i></span>
+    <span>Пчёлка</span>
   </a>
-  <nav class="doctabs" id="navTabs" aria-label="Документы"></nav>
-  <a class="btn btn-gold btn-sm nav-cta" href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">Играть в VK <span class="arr">↗</span></a>
+  <nav class="topnav" id="navTabs" aria-label="Документы"></nav>
+  <a class="vk-link" href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">Бот в VK ↗</a>
 </header>
 
-<section class="hero" id="top">
-  <svg class="hero-deco deco-r" viewBox="0 0 220 220" fill="none" stroke="#d9a441" stroke-width="1" aria-hidden="true">
-    <polygon points="110,6 200,58 200,162 110,214 20,162 20,58"/>
-    <polygon points="110,34 176,72 176,148 110,186 44,148 44,72"/>
-    <circle cx="110" cy="110" r="30"/>
-  </svg>
-  <svg class="hero-deco deco-l" viewBox="0 0 220 220" fill="none" stroke="#d9a441" stroke-width="1" aria-hidden="true">
-    <polygon points="110,6 200,58 200,162 110,214 20,162 20,58"/>
-    <polygon points="110,34 176,72 176,148 110,186 44,148 44,72"/>
-    <circle cx="110" cy="110" r="30"/>
-  </svg>
+<div class="page" id="top">
 
-  <div class="hero-inner">
-    <svg viewBox="0 0 220 220" class="emblem" aria-hidden="true">
-      <defs>
-        <linearGradient id="goldGradHero" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0" stop-color="#f3d27a"/><stop offset=".55" stop-color="#d9a441"/><stop offset="1" stop-color="#9a741f"/>
-        </linearGradient>
-        <clipPath id="beeBodyHero"><ellipse cx="110" cy="124" rx="34" ry="46"/></clipPath>
-      </defs>
-      <circle cx="110" cy="110" r="102" fill="none" stroke="url(#goldGradHero)" stroke-width="1.6"/>
-      <circle cx="110" cy="110" r="92" fill="none" stroke="#d9a441" stroke-width="1" stroke-dasharray="3 6" opacity=".55"/>
-      <polygon points="110,0 117,4 117,12 110,16 103,12 103,4" transform="translate(0,-8)" fill="#d9a441"/>
-      <polygon points="110,0 117,4 117,12 110,16 103,12 103,4" transform="translate(0,204)" fill="#d9a441"/>
-      <polygon points="110,0 117,4 117,12 110,16 103,12 103,4" transform="translate(-102,102) rotate(-90 110 8)" fill="#d9a441"/>
-      <polygon points="110,0 117,4 117,12 110,16 103,12 103,4" transform="translate(102,102) rotate(90 110 8)" fill="#d9a441"/>
-      <ellipse cx="70" cy="88" rx="31" ry="16" transform="rotate(-32 70 88)" fill="rgba(243,235,215,.16)" stroke="#d9a441" stroke-width="1.6"/>
-      <ellipse cx="150" cy="88" rx="31" ry="16" transform="rotate(32 150 88)" fill="rgba(243,235,215,.16)" stroke="#d9a441" stroke-width="1.6"/>
-      <path d="M101 60 Q92 42 78 37" fill="none" stroke="#d9a441" stroke-width="2" stroke-linecap="round"/>
-      <path d="M119 60 Q128 42 142 37" fill="none" stroke="#d9a441" stroke-width="2" stroke-linecap="round"/>
-      <circle cx="76" cy="36" r="4" fill="#d9a441"/><circle cx="144" cy="36" r="4" fill="#d9a441"/>
-      <ellipse cx="110" cy="124" rx="34" ry="46" fill="#20180d" stroke="url(#goldGradHero)" stroke-width="2.4"/>
-      <g clip-path="url(#beeBodyHero)" fill="#d9a441">
-        <rect x="70" y="104" width="80" height="11"/>
-        <rect x="70" y="126" width="80" height="11"/>
-        <rect x="70" y="148" width="80" height="11"/>
-      </g>
-      <circle cx="110" cy="74" r="17" fill="#171208" stroke="url(#goldGradHero)" stroke-width="2.2"/>
-      <circle cx="103" cy="72" r="2.6" fill="#f3d27a"/><circle cx="117" cy="72" r="2.6" fill="#f3d27a"/>
-      <path d="M104 82 Q110 86 116 82" fill="none" stroke="#d9a441" stroke-width="1.8" stroke-linecap="round"/>
-      <path d="M102 168 L118 168 L110 183 Z" fill="url(#goldGradHero)"/>
+  <div class="masthead">
+    <p class="mast-eyebrow">Республика Пчёлка · Официальное опубликование</p>
+    <h1>Законы и уставы</h1>
+    <p class="mast-sub">Конституция и уставы фракций государства: Правительства, полиции, больницы и новостной программы.</p>
+    <p class="mast-meta">Пять документов · <span id="statArticles">107</span> статей · Играть: <a href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">vk.ru/bee.gamebot</a></p>
+  </div>
+
+  <nav class="index" id="docIndex" aria-label="Все документы"></nav>
+
+  <main class="doc" id="docView">
+    <p class="doc-kicker" id="docKicker"></p>
+    <h2 class="doc-title" id="docTitle"></h2>
+    <p class="doc-desc" id="docDesc"></p>
+    <p class="doc-meta" id="docMeta"></p>
+
+    <div class="search-row">
+      <label>Поиск по статьям
+        <input id="searchInput" type="search" placeholder="например, розыск или налог" aria-label="Поиск по статьям текущего документа">
+      </label>
+    </div>
+
+    <nav class="doc-toc" id="toc" aria-label="Главы документа"></nav>
+
+    <div id="content">
+      <p class="loading">Загружаем документы…</p>
+    </div>
+
+    <div class="empty" id="emptySearch" hidden>
+      <p>Ничего не найдено.</p>
+      <button type="button" id="clearSearch">Сбросить поиск</button>
+    </div>
+  </main>
+
+  <footer>
+    <svg viewBox="0 0 32 32" class="bee" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <ellipse cx="9" cy="10" rx="5.5" ry="3" transform="rotate(-25 9 10)"/>
+      <ellipse cx="23" cy="10" rx="5.5" ry="3" transform="rotate(25 23 10)"/>
+      <ellipse cx="16" cy="19" rx="7" ry="9"/>
+      <path d="M9.8 16.5h12.4M10.6 21.5h10.8"/>
+      <path d="M13.5 10Q12 6.5 9.5 5.5M18.5 10Q20 6.5 22.5 5.5"/>
+      <circle cx="16" cy="12.2" r="3.1"/>
     </svg>
+    <p>Республика Пчёлка — ролевое государство сообщества бота «Пчёлка» в VK.</p>
+    <p><a href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">vk.ru/bee.gamebot</a></p>
+  </footer>
 
-    <p class="eyebrow">Республика Пчёлка · Свод законов</p>
-    <h1>Законы и уставы<br><em>государства</em></h1>
-    <div class="ornament"><span class="line"></span><span class="diamond"></span><span class="line"></span></div>
-    <p class="hero-sub">Конституция и уставы всех фракций Республики: права граждан, полномочия Правительства, полиции, больницы и новостной программы — в одном месте.</p>
-    <div class="hero-cta">
-      <a class="btn btn-gold btn-lg" href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">Играть в бота в VK <span class="arr">↗</span></a>
-      <a class="btn btn-ghost btn-lg" href="#docs">Читать законы</a>
-    </div>
-    <div class="hero-stats">
-      <div><b>5</b><span>документов</span></div>
-      <div><b id="statArticles">—</b><span>статей</span></div>
-      <div><b>4</b><span>фракции</span></div>
-      <div><b>10</b><span>рангов</span></div>
-    </div>
-  </div>
-</section>
+</div>
 
-<main class="wrap" id="docs">
-  <section class="doc-cards" id="docCards" aria-label="Все документы"></section>
-
-  <section class="doc-head">
-    <div class="doc-head-icon" id="docIcon"></div>
-    <div class="doc-head-text">
-      <p class="eyebrow eyebrow-sm" id="docKicker">Основной закон</p>
-      <h2 id="docTitle">Конституция Республики Пчёлка</h2>
-      <p class="doc-desc" id="docDesc"></p>
-      <div class="chips" id="docMeta"></div>
-    </div>
-    <label class="search">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-      <input id="searchInput" type="search" placeholder="Поиск по статьям…" aria-label="Поиск по статьям текущего документа">
-    </label>
-  </section>
-
-  <div class="layout">
-    <aside class="toc">
-      <p class="toc-title">Содержание</p>
-      <nav id="toc" aria-label="Главы документа"></nav>
-      <div class="toc-card">
-        <h4>Стань гражданином</h4>
-        <p>Законы пишутся для тех, кто играет. Заходи в бота «Пчёлка», получай приглашение во фракцию — и живи по уставу.</p>
-        <a class="btn btn-dark btn-sm" href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">Открыть бота <span class="arr">↗</span></a>
-      </div>
-    </aside>
-    <article class="content" id="content">
-      <div class="loading">Загружаем документы…</div>
-    </article>
-  </div>
-
-  <div class="empty" id="emptySearch" hidden>
-    <p>По вашему запросу статей не найдено.</p>
-    <button type="button" id="clearSearch">Сбросить поиск</button>
-  </div>
-</main>
-
-<section class="cta-band">
-  <div class="cta-inner">
-    <svg class="hero-deco deco-r" viewBox="0 0 220 220" fill="none" stroke="#d9a441" stroke-width="1" aria-hidden="true">
-      <polygon points="110,6 200,58 200,162 110,214 20,162 20,58"/>
-      <polygon points="110,34 176,72 176,148 110,186 44,148 44,72"/>
-    </svg>
-    <p class="eyebrow">Сообщество «Пчёлка»</p>
-    <h3>Стань гражданином Республики</h3>
-    <p>Экономика, кланы, казино, дуэли и ролевое государство с фракциями, розыском и законами. Всё начинается с одного сообщения боту.</p>
-    <a class="btn btn-gold btn-lg" href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">Играть в VK <span class="arr">↗</span></a>
-  </div>
-</section>
-
-<footer>
-  <svg viewBox="0 0 48 48" class="bee-mini bee-mini-lg" aria-hidden="true">
-    <defs><clipPath id="beeClipF"><ellipse cx="24" cy="29" rx="10.5" ry="13.5"/></clipPath></defs>
-    <ellipse cx="13" cy="16" rx="8.5" ry="4.8" transform="rotate(-27 13 16)" fill="rgba(243,235,215,.22)" stroke="#d9a441" stroke-width="1.5"/>
-    <ellipse cx="35" cy="16" rx="8.5" ry="4.8" transform="rotate(27 35 16)" fill="rgba(243,235,215,.22)" stroke="#d9a441" stroke-width="1.5"/>
-    <path d="M20 18 Q16 10 9 8" fill="none" stroke="#d9a441" stroke-width="1.6" stroke-linecap="round"/>
-    <path d="M28 18 Q32 10 39 8" fill="none" stroke="#d9a441" stroke-width="1.6" stroke-linecap="round"/>
-    <circle cx="8" cy="8" r="2" fill="#d9a441"/><circle cx="40" cy="8" r="2" fill="#d9a441"/>
-    <ellipse cx="24" cy="29" rx="10.5" ry="13.5" fill="#1d160b" stroke="#d9a441" stroke-width="1.9"/>
-    <g clip-path="url(#beeClipF)" fill="#d9a441"><rect x="12" y="26" width="24" height="3.6"/><rect x="12" y="33" width="24" height="3.6"/></g>
-    <circle cx="24" cy="17.5" r="6" fill="#1d160b" stroke="#d9a441" stroke-width="1.8"/>
-    <circle cx="21.8" cy="16.8" r="1" fill="#f3d27a"/><circle cx="26.2" cy="16.8" r="1" fill="#f3d27a"/>
-    <path d="M21 42.5 L27 42.5 L24 47 Z" fill="#d9a441"/>
-  </svg>
-  <p class="f-brand">Республика Пчёлка</p>
-  <div class="f-links" id="footerLinks"></div>
-  <p class="f-note">Ролевые документы сообщества бота «Пчёлка» в VK — <a href="https://vk.ru/bee.gamebot" target="_blank" rel="noopener">vk.ru/bee.gamebot</a><br>Конституция имеет высшую юридическую силу. 🐝</p>
-</footer>
-
-<noscript><p style="text-align:center;padding:20px;color:#a99f8d">Для чтения законов включите JavaScript или откройте бота в VK: https://vk.ru/bee.gamebot</p></noscript>
+<noscript><p style="text-align:center;padding:20px">Для чтения законов включите JavaScript или откройте бота в VK: https://vk.ru/bee.gamebot</p></noscript>
 <script src="app.js"></script>
 </body>
 </html>
