@@ -3793,10 +3793,22 @@ def decree_image(text, faction_name, sender, number, ts=None):
         draw.text(((1100 - (bb[2] - bb[0])) // 2, 138), _pil_trunc(draw, faction_name or "", _pil_font(26, True), 900),
                   font=_pil_font(26, True), fill=(120, 95, 45))
         draw.line([180, 190, 920, 190], fill=(150, 120, 65), width=3)
+        # Текст обязан помещаться в рамку целиком: шрифт уменьшается, пока все строки не влезут
+        body = text or ""
+        size = 28
+        lines = _pil_wrap(draw, body, _pil_font(size), 940)
+        while size > 16 and len(lines) > int((640 - 225) / (size + 12)):
+            size -= 2
+            lines = _pil_wrap(draw, body, _pil_font(size), 940)
+        max_lines = int((640 - 225) / (size + 12))
+        if len(lines) > max_lines:  # даже на минимальном шрифте не влезло — крайняя мера
+            lines = lines[:max_lines]
+            if lines:
+                lines[-1] = _pil_trunc(draw, lines[-1] + " …", _pil_font(size), 940)
         yy = 225
-        for line in _pil_wrap(draw, text or "", _pil_font(28), 940)[:11]:
-            draw.text((80, yy), line, font=_pil_font(28), fill=(45, 38, 28))
-            yy += 40
+        for line in lines:
+            draw.text((80, yy), line, font=_pil_font(size), fill=(45, 38, 28))
+            yy += size + 12
         draw.text((80, 642), dt(now())[:16] if ts is None else (dt(ts)[:16] if ts else "дата не сохранилась"),
                   font=_pil_font(22), fill=(105, 90, 60))
         sig = f"— {_pil_trunc(draw, sender or '', _pil_font(25, True), 420)}"
@@ -3984,7 +3996,9 @@ async def h_decree(b, c):
     if not ok:
         return await c.reply("❌ Указы может издавать лидер правительства (ранг 10) и владелец. Архив: /указы")
     if not text:
-        return await c.reply("❗ Издать указ: /указ «текст» · Посмотреть по номеру: /указ <номер> · Все указы: /указы")
+        return await c.reply("❗ Издать указ: /указ «текст» (до 150 символов) · Посмотреть по номеру: /указ <номер> · Все указы: /указы")
+    if len(text) > 150:
+        return await c.reply(f"❌ Текст указа слишком длинный: {len(text)} символов. Максимум — 150, сократите текст.")
     sender = (c.u or {}).get("name") or (await b.user(c.uid))["name"]
     await b.db.x("UPDATE pch_factions SET decree_count=COALESCE(decree_count,0)+1,updated=? WHERE id=?",
                  (now(), fac["id"]))
