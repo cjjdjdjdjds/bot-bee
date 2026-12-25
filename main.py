@@ -164,7 +164,8 @@ SCHEMA = [
        last_work INTEGER DEFAULT 0, clan_id INTEGER DEFAULT 0, created INTEGER DEFAULT 0, ref_code TEXT, ref_by INTEGER DEFAULT 0,
        refs INTEGER DEFAULT 0, started INTEGER DEFAULT 0,
        prestige INTEGER DEFAULT 0, ref_paid INTEGER DEFAULT 0, notify INTEGER DEFAULT 0,
-       last_seen INTEGER DEFAULT 0, last_duel INTEGER DEFAULT 0)""",
+       last_seen INTEGER DEFAULT 0, last_duel INTEGER DEFAULT 0,
+       jail_until INTEGER DEFAULT 0, jail_reason TEXT DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS clans(id INTEGER PRIMARY KEY AUTOINCREMENT,
        name TEXT, key TEXT UNIQUE, leader INTEGER, money INTEGER DEFAULT 0,
        lvl INTEGER DEFAULT 1, rating INTEGER DEFAULT 1000, wins INTEGER DEFAULT 0,
@@ -214,6 +215,24 @@ SCHEMA = [
        turn_until INTEGER DEFAULT 0, updated INTEGER)""",
     """CREATE TABLE IF NOT EXISTS pch_seasons(id INTEGER PRIMARY KEY,
        started_by INTEGER DEFAULT 0, started_at INTEGER DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS pch_factions(id INTEGER PRIMARY KEY AUTOINCREMENT,
+       name TEXT, direction TEXT, leader_id INTEGER DEFAULT 0, created INTEGER DEFAULT 0, updated INTEGER DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS pch_faction_members(user_id INTEGER PRIMARY KEY, faction_id INTEGER,
+       rank INTEGER DEFAULT 0, joined INTEGER DEFAULT 0)""",
+    "CREATE INDEX IF NOT EXISTS idx_fac_members_faction ON pch_faction_members(faction_id,rank)",
+    """CREATE TABLE IF NOT EXISTS pch_faction_invites(id INTEGER PRIMARY KEY AUTOINCREMENT, faction_id INTEGER,
+       user_id INTEGER, inviter INTEGER DEFAULT 0, status TEXT DEFAULT 'pending', ts INTEGER DEFAULT 0)""",
+    "CREATE INDEX IF NOT EXISTS idx_fac_invites_user ON pch_faction_invites(user_id,status)",
+    """CREATE TABLE IF NOT EXISTS pch_faction_rank_perms(faction_id INTEGER, rank INTEGER, perm TEXT,
+       allowed INTEGER DEFAULT 1, PRIMARY KEY(faction_id,rank,perm))""",
+    """CREATE TABLE IF NOT EXISTS pch_wanted(user_id INTEGER PRIMARY KEY, stars INTEGER DEFAULT 0, reason TEXT DEFAULT '',
+       issuer INTEGER DEFAULT 0, faction_id INTEGER DEFAULT 0, ts INTEGER DEFAULT 0)""",
+    "CREATE INDEX IF NOT EXISTS idx_wanted_stars ON pch_wanted(stars)",
+    """CREATE TABLE IF NOT EXISTS pch_arrests(id INTEGER PRIMARY KEY AUTOINCREMENT, cop_id INTEGER, target_id INTEGER,
+       faction_id INTEGER, peer_id INTEGER, msg_id INTEGER DEFAULT 0, status TEXT DEFAULT 'cop_turn',
+       cop_action TEXT DEFAULT '', suspect_action TEXT DEFAULT '', stars INTEGER DEFAULT 0, sentence_min INTEGER DEFAULT 0,
+       reason TEXT DEFAULT '', final_text TEXT DEFAULT '', created INTEGER DEFAULT 0, expires INTEGER DEFAULT 0)""",
+    "CREATE INDEX IF NOT EXISTS idx_arrests_status ON pch_arrests(status,expires)",
 ]
 
 
@@ -409,6 +428,7 @@ HELP = """🐝 ПЧЕЛКА · РП-экономика ВКонтакте
 🏢 /бизнес — пассивный доход
 🏠 /дом · 🚗 /машина — имущество: бонусы и мощь
 🏴 /клан — кланы, казна и битвы кланов
+🛡 /фракция — ваша фракция · 🚔 /wanted — планшет розыска (полиция)
 ⚔️ /дуэль @user <ставка> — личный бой (с 3 уровня)
 ⭐ /вип — привилегии · /престиж — звезда за эндгейм-мёд (с 25 уровня)
 🗓 /сезон — текущий сезон · /сезон инфо — подробно о сезоне
@@ -536,6 +556,7 @@ class Bot:
         s.notified, s.pending_broadcast = set(), {}
         s.durak_locks = defaultdict(asyncio.Lock)
         s.season_lock = asyncio.Lock()
+        s.faction_lock = asyncio.Lock()
 
     # ── VK API ──
     async def vk(s, method, **p):
@@ -704,7 +725,7 @@ class Bot:
                          ("refs", "INTEGER DEFAULT 0"), ("started", "INTEGER DEFAULT 0"),
                          ("prestige", "INTEGER DEFAULT 0"), ("ref_paid", "INTEGER DEFAULT 0"),
                          ("notify", "INTEGER DEFAULT 0"), ("last_seen", "INTEGER DEFAULT 0"),
-                         ("last_duel", "INTEGER DEFAULT 0")):
+                         ("last_duel", "INTEGER DEFAULT 0"), ("jail_until", "INTEGER DEFAULT 0"), ("jail_reason", "TEXT DEFAULT ''")):
             try:  # миграция старой базы; на свежей колонка уже есть — ошибка игнорируется
                 await s.db.x(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
                 if col == "started":  # все, кто уже играл, считаются зарегистрированными
@@ -1330,6 +1351,16 @@ class Bot:
                 await answer(f"🎉 Сезон {n} начался!")
                 return await edit(f"🎉 Сезон {n} начался!\nВсе аккаунты, бизнесы и кланы сброшены. "
                                   "Уровень каждого игрока сохранён. Оповещение уходит во все чаты и лички.")
+            if cmd == "faction_inv":
+                text = await faction_invite_respond(s, num(pl.get("iid")), uid, pl.get("act") == "accept")
+                await answer(text.split("\n")[0])
+                return await edit(text)
+            if cmd == "arrest_act":
+                err, text, kb_str, _sess = await arrest_apply_action(s, num(pl.get("aid")), uid, str(pl.get("act") or ""))
+                await answer((err or text or "Готово").split("\n")[0])
+                if err:
+                    return
+                return await edit(text, kb_str)
             if cmd == "act":
                 act = pl.get("act")
                 if act == "bonus":
@@ -1569,6 +1600,16 @@ class Bot:
                     except Exception:
                         pass
                 return
+        if u.get("jail_until"):
+            if u["jail_until"] <= t and uid != OWNER:
+                await faction_release(s, uid)  # срок вышел — снимаем тюрьму и розыск
+                u["jail_until"] = 0
+            elif uid != OWNER:
+                peek = parse_cmd(m.get("text", ""), chat)
+                if peek and peek[0] not in JAIL_ALLOWED_COMMANDS:
+                    await s.send(peer, f"🔒 Вы в тюрьме до {dt(u['jail_until'])[11:16]} (осталось {fdur(u['jail_until'] - t)}). "
+                                       f"Причина: {u.get('jail_reason') or 'розыск'}. Игровые команды недоступны.")
+                    return
         if t - (u.get("last_seen") or 0) > 300:  # активность для клановых боёв и напоминаний
             await s.db.x("UPDATE users SET last_seen=? WHERE id=?", (t, uid))
             u["last_seen"] = t
@@ -1635,6 +1676,9 @@ async def h_profile(b, c):
     ass = await b.assets(u["id"])
     nb = (await b.db.q1("SELECT COUNT(*) n FROM biz WHERE user_id=?", (u["id"],)))["n"]
     clan = await b.clan(u["clan_id"]) if u["clan_id"] else None
+    fac = await faction_of(b, u["id"])
+    fac_line = f"🛡 Фракция: {fac['name']} — {faction_rank_title(fac['direction'], fac['member_rank'])} ({fac['member_rank']})" if fac else None
+    jail_line = f"🔒 В тюрьме до {dt(u['jail_until'])[11:16]} — розыск {u.get('jail_reason') or ''}" if u.get("jail_until") and u["jail_until"] > now() else None
     lv = lvl_of(u["xp"])
     role = "👑 Владелец" if u["id"] == OWNER else f"🛡 {b.admins[u['id']]}" if u["id"] in b.admins else ""
     outfit = await b.outfit_line(u["id"])
@@ -1652,6 +1696,8 @@ async def h_profile(b, c):
         f"🏅 Уровень: {lv} ({u['xp']}/{need_xp(lv)} xp)",
         f"💰 Баланс: {fm(u['money'])}",
         f"🏴 Клан: {clan['name'] + (' (лидер)' if clan['leader'] == u['id'] else '') if clan else 'нет'}",
+        *([fac_line] if fac_line else []),
+        *([jail_line] if jail_line else []),
         f"🏢 Бизнесов: {nb} · 🏠 Домов: {sum(k == 'house' for k, _ in ass)} · "
         f"🚗 Машин: {sum(k == 'car' for k, _ in ass)}",
         f"⚔️ Боевая мощь: {power(u, ass)} · 📈 Бонус к доходу: +{int((im - 1) * 100)}%",
@@ -2231,6 +2277,7 @@ OWNER_HELP = [
     "/setadmin @user <роль> — назначить админа бота", "/deladmin @user — снять админку", "/admins — список админов",
     "/сезон · /сезон инфо — текущий сезон",
     "/сезон начать — ТОЛЬКО ВЛАДЕЛЕЦ: новый сезон, сброс всех аккаунтов/бизнесов/кланов (уровень сохраняется), оповещение во все чаты и лички",
+    "/админ фракция создать|удалить|список|лидер|права|инфо — фракции и права рангов (только владелец)",
 ]
 
 
@@ -2444,7 +2491,9 @@ async def h_broadcast(b, c):
 # ── Сезоны ──
 SEASON_WIPE_TABLES = ("biz", "assets", "pch_inventory", "pch_worn", "rewards", "pch_ledger",
                       "pch_ach", "pch_quests", "pch_duels", "pch_durak_games",
-                      "pch_durak_players", "pch_durak_rooms", "clans")
+                      "pch_durak_players", "pch_durak_rooms", "clans",
+                      "pch_arrests", "pch_wanted", "pch_faction_invites", "pch_faction_rank_perms",
+                      "pch_faction_members", "pch_factions")
 
 
 async def season_current(b):
@@ -2488,7 +2537,7 @@ async def season_start_reset(b, owner_id):
         # оповещение о новом сезоне не дойдёт в лички. Баны/муты — не игровая прогрессия, их не сбрасываем.
         await b.db.x(
             "UPDATE users SET money=?, vip_until=0, last_bonus=0, streak=0, last_work=0, "
-            "clan_id=0, ref_by=0, refs=0, prestige=0, ref_paid=0, last_duel=0", (START_MONEY,))
+            "clan_id=0, ref_by=0, refs=0, prestige=0, ref_paid=0, last_duel=0, jail_until=0, jail_reason=''", (START_MONEY,))
         for t in SEASON_WIPE_TABLES:
             await b.db.x(f"DELETE FROM {t}")
         notified = getattr(b, "notified", None)
@@ -2549,6 +2598,1016 @@ async def h_season(b, c):
                              "/сезон начать — только владелец: запустить новый сезон, "
                              "сбросить всех (уровень сохраняется) и оповестить все чаты и лички")
     return await c.reply("Использование: /сезон · /сезон инфо · /сезон начать (только владелец)")
+
+
+
+# ── РП: фракции, полиция, розыск, арест, тюрьма ──
+FACTION_DIRS = {
+    "police": "Правоохранительные органы",
+    "gov": "Правительство",
+    "health": "Здравоохранение",
+    "news": "Новостная программа",
+}
+FACTION_DIR_ALIASES = {
+    "police": ("правоохранительные органы", "правоохранительные", "полиция", "полицейский", "менты", "правоохранитель"),
+    "gov": ("правительство", "государство", "госорганы", "гос органы"),
+    "health": ("здравоохранение", "медицина", "медицинская", "больница", "здоровье"),
+    "news": ("новостная программа", "новостная", "новости", "сми", "пресса"),
+}
+FACTION_RANK_TITLES = {
+    "police": ("Кадет", "Рядовой", "Ефрейтор", "Сержант", "Старшина", "Лейтенант", "Старший лейтенант", "Капитан", "Майор", "Полковник", "Лидер"),
+    "gov": ("Стажёр", "Чиновник", "Специалист", "Эксперт", "Советник", "Начальник отдела", "Директор департамента", "Заместитель министра", "Министр", "Премьер-министр", "Лидер"),
+    "health": ("Студент", "Санитар", "Фельдшер", "Врач-интерн", "Врач", "Старший врач", "Заведующий отделением", "Зам. главврача", "Главврач", "Профессор медицины", "Лидер"),
+    "news": ("Стажёр", "Репортёр", "Корреспондент", "Журналист", "Редактор", "Ведущий", "Главный редактор", "Директор новостей", "Медиаменеджер", "Генеральный продюсер", "Лидер"),
+}
+FACTION_PERMS = ("invite", "uninvite", "rank", "gov", "su", "arrest", "wanted")
+FACTION_PERM_ALIASES = {
+    "invite": "invite", "приглашать": "invite", "приглашение": "invite", "пригласить": "invite",
+    "uninvite": "uninvite", "выгонять": "uninvite", "исключать": "uninvite", "выгнать": "uninvite",
+    "rank": "rank", "ранг": "rank", "ранги": "rank",
+    "gov": "gov", "гос": "gov", "говорить": "gov", "новости": "gov",
+    "su": "su", "розыск": "su", "выдатьрозыск": "su",
+    "arrest": "arrest", "арест": "arrest", "задерживать": "arrest", "задержать": "arrest",
+    "wanted": "wanted", "планшет": "wanted", "список": "wanted",
+}
+JAIL_ALLOWED_COMMANDS = {"help", "помощь", "start", "старт", "меню", "menu", "команды",
+                         "profile", "профиль", "проф", "я", "balance", "баланс", "бал",
+                         "сезон", "season", "seasons"}
+
+
+def _clean_phrase(text):
+    return re.sub(r"\s+", " ", (text or "")).strip(" \t\r\n«»\"'·,")
+
+
+def faction_dir_from_text(text):
+    """Ищет направление фракции в тексте; возвращает (ключ, алиас, позиция) или (None,'','')"""
+    low = (text or "").lower()
+    best, best_len, best_alias, best_pos = None, -1, "", -1
+    for key, aliases in FACTION_DIR_ALIASES.items():
+        for a in aliases:
+            i = low.find(a)
+            if i >= 0 and len(a) > best_len:
+                best, best_len, best_alias, best_pos = key, len(a), a, i
+    return best, best_alias, best_pos
+
+
+def faction_rank_title(direction, rank):
+    titles = FACTION_RANK_TITLES.get(direction) or FACTION_RANK_TITLES["gov"]
+    return titles[max(0, min(10, int(rank or 0)))]
+
+
+async def _fac_names(b, uids):
+    names, lns = {}, {}
+    for uid in dict.fromkeys(u for u in uids if u and u > 0):
+        u = await b.user(uid)
+        names[uid] = u["name"] or f"id{uid}"
+        lns[uid] = ln(u)
+    return names, lns
+
+
+async def faction_by_query(b, q):
+    q = _clean_phrase(q)
+    if not q:
+        return None
+    if q.isdigit():
+        return await b.db.q1("SELECT * FROM pch_factions WHERE id=?", (int(q),))
+    rows = await b.db.q("SELECT * FROM pch_factions")
+    for r in rows:
+        if (r["name"] or "").lower() == q.lower():
+            return r
+    matches = [r for r in rows if q.lower() in (r["name"] or "").lower()]
+    return matches[0] if len(matches) == 1 else None
+
+
+async def faction_member(b, fid, uid):
+    return await b.db.q1("SELECT * FROM pch_faction_members WHERE faction_id=? AND user_id=?", (fid, uid))
+
+
+async def faction_of(b, uid):
+    return await b.db.q1(
+        "SELECT f.*, m.rank AS member_rank, m.joined AS member_joined FROM pch_faction_members m "
+        "JOIN pch_factions f ON f.id=m.faction_id WHERE m.user_id=?", (uid,))
+
+
+def _member_dict(fac, uid):
+    return {"user_id": uid, "faction_id": fac["id"], "rank": int(fac.get("member_rank") or 0)}
+
+
+def faction_perm_default(faction, rank, perm):
+    rank = int(rank or 0)
+    if faction and faction["direction"] == "police" and perm in ("su", "arrest", "wanted"):
+        return rank >= 5
+    if perm in ("invite", "uninvite", "rank", "gov"):
+        return rank >= 10
+    return False
+
+
+async def faction_has_perm(b, faction, member, perm):
+    if not faction or not member:
+        return False
+    row = await b.db.q1(
+        "SELECT allowed FROM pch_faction_rank_perms WHERE faction_id=? AND rank=? AND perm=?",
+        (faction["id"], int(member["rank"] or 0), perm))
+    if row:
+        return bool(row["allowed"])
+    return faction_perm_default(faction, int(member["rank"] or 0), perm)
+
+
+async def faction_actor(b, uid, perm=None):
+    """(фракция, участник, есть_право) для текущего пользователя."""
+    fac = await faction_of(b, uid)
+    if not fac:
+        return None, None, False
+    mem = _member_dict(fac, uid)
+    if perm is None:
+        return fac, mem, True
+    return fac, mem, await faction_has_perm(b, fac, mem, perm)
+
+
+async def faction_set_perm(b, fid, rank, perm, allowed):
+    if allowed is None:
+        await b.db.x("DELETE FROM pch_faction_rank_perms WHERE faction_id=? AND rank=? AND perm=?",
+                     (fid, rank, perm))
+    else:
+        await b.db.x("INSERT OR REPLACE INTO pch_faction_rank_perms(faction_id,rank,perm,allowed) VALUES(?,?,?,?)",
+                     (fid, rank, perm, 1 if allowed else 0))
+
+
+async def faction_appoint_leader(b, fac, tid):
+    """Владелец назначает лидера (rank=10): прошлый лидер становится rank=9, человек добавляется во фракцию."""
+    fid = fac["id"]
+    await b.db.x("UPDATE pch_faction_members SET rank=9 WHERE faction_id=? AND rank>=10 AND user_id!=?", (fid, tid))
+    await b.db.x("DELETE FROM pch_faction_members WHERE user_id=?", (tid,))
+    await b.db.x("INSERT INTO pch_faction_members(user_id,faction_id,rank,joined) VALUES(?,?,10,?)",
+                 (tid, fid, now()))
+    await b.db.x("UPDATE pch_factions SET leader_id=?,updated=? WHERE id=?", (tid, now(), fid))
+
+
+async def faction_info_text(b, fac):
+    members = await b.db.q(
+        "SELECT m.user_id,m.rank,u.name FROM pch_faction_members m LEFT JOIN users u ON u.id=m.user_id "
+        "WHERE m.faction_id=? ORDER BY m.rank DESC,u.name", (fac["id"],))
+    names, _ = await _fac_names(b, [fac["leader_id"]]) if fac.get("leader_id") else ({}, {})
+    lines = [f"🛡 ФРАКЦИЯ «{fac['name']}» · #{fac['id']}", "━━━━━━━━━━━━━━",
+             f"🧭 Направление: {FACTION_DIRS.get(fac['direction'], fac['direction'])}",
+             f"👑 Лидер: {names.get(fac['leader_id'], '—')} · 👥 Участников: {len(members)}",
+             f"📅 Создана: {dt(fac['created'])[:10] if fac.get('created') else '—'}", "",
+             "Состав (ранг 10 — лидер):"]
+    for m in members[:40]:
+        r = int(m["rank"] or 0)
+        lines.append(f"• {ln({'id': m['user_id'], 'name': m['name'] or ''})} — {r} · "
+                     f"{faction_rank_title(fac['direction'], r)}{' 👑' if r >= 10 else ''}")
+    if len(members) > 40:
+        lines.append(f"… и ещё {len(members) - 40}")
+    return "\n".join(lines)
+
+
+async def faction_invite_respond(b, iid, uid, accept):
+    inv = await b.db.q1("SELECT * FROM pch_faction_invites WHERE id=?", (iid,))
+    if not inv:
+        return "❌ Приглашение во фракцию не найдено."
+    if inv["user_id"] != uid:
+        return "❌ Это приглашение не для вас."
+    if inv["status"] != "pending":
+        return "❌ Приглашение уже обработано."
+    fac = await b.db.q1("SELECT * FROM pch_factions WHERE id=?", (inv["faction_id"],))
+    if not fac:
+        await b.db.x("UPDATE pch_faction_invites SET status='declined' WHERE id=?", (iid,))
+        return "❌ Эта фракция больше не существует."
+    if not accept:
+        await b.db.x("UPDATE pch_faction_invites SET status='declined' WHERE id=?", (iid,))
+        return f"❌ Вы отклонили приглашение во фракцию «{fac['name']}»."
+    if await faction_of(b, uid):
+        await b.db.x("UPDATE pch_faction_invites SET status='declined' WHERE id=?", (iid,))
+        return "❌ Вы уже состоите во фракции и не можете принять ещё одно приглашение."
+    await b.db.x("DELETE FROM pch_faction_members WHERE user_id=?", (uid,))
+    await b.db.x("INSERT INTO pch_faction_members(user_id,faction_id,rank,joined) VALUES(?,?,0,?)",
+                 (uid, fac["id"], now()))
+    await b.db.x("UPDATE pch_faction_invites SET status='accepted' WHERE id=?", (iid,))
+    return (f"✅ Вы вступили во фракцию «{fac['name']}» ({FACTION_DIRS.get(fac['direction'], '')}).\n"
+            f"Ваш ранг: 0 · {faction_rank_title(fac['direction'], 0)}. Команды фракции — /фракция")
+
+
+async def gov_broadcast(b, text):
+    """Государственные новости: во все беседы и в лички всем, кто запускал бота."""
+    sent_chats = sent_pm = failed = 0
+    peers = set(getattr(b, "chats", set()) or set())
+    try:
+        peers.update(r["peer_id"] for r in await b.db.q("SELECT peer_id FROM chats"))
+    except Exception:
+        pass
+    for peer in sorted(peers):
+        if await b.send(peer, text):
+            sent_chats += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.12)
+    for r in await b.db.q("SELECT id FROM users WHERE started=1 ORDER BY id"):
+        if await b.send(r["id"], text):
+            sent_pm += 1
+        else:
+            failed += 1
+        await asyncio.sleep(0.25)
+    return sent_chats, sent_pm, failed
+
+
+# ── картинки планшета и розыска (Pillow) ──
+def _pil_text_w(draw, text, font):
+    bb = draw.textbbox((0, 0), text, font=font)
+    return bb[2] - bb[0]
+
+
+def _pil_trunc(draw, text, font, width):
+    text = (text or "").replace("\n", " ")
+    if _pil_text_w(draw, text, font) <= width:
+        return text
+    while text and _pil_text_w(draw, text + "…", font) > width:
+        text = text[:-1]
+    return text + "…"
+
+
+def _pil_wrap(draw, text, font, width):
+    words = (text or "").replace("\n", " ").split()
+    lines, cur = [], ""
+    for w in words:
+        test = (cur + " " + w).strip()
+        if not cur or _pil_text_w(draw, test, font) <= width:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines or ["—"]
+
+
+def _draw_star(draw, cx, cy, r, filled):
+    import math
+    pts = []
+    for i in range(10):
+        ang = -math.pi / 2 + i * math.pi / 5
+        rad = r if i % 2 == 0 else r * 0.45
+        pts.append((cx + rad * math.cos(ang), cy + rad * math.sin(ang)))
+    if filled:
+        draw.polygon(pts, fill=(245, 190, 40), outline=(255, 230, 150))
+    else:
+        draw.polygon(pts, outline=(120, 130, 160))
+
+
+def _draw_stars(draw, x, y, stars, r=30, gap=78):
+    for i in range(5):
+        _draw_star(draw, x + i * gap, y, r, i < int(stars or 0))
+
+
+def wanted_card_image(name, stars, reason, issuer, faction_name):
+    if Image is None:
+        return None
+    try:
+        from io import BytesIO
+        img = Image.new("RGB", (1000, 560), (16, 20, 36))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, 1000, 96], fill=(150, 25, 35))
+        draw.text((28, 20), "WANTED", font=_pil_font(52, True), fill=(255, 255, 255))
+        draw.text((700, 32), "РОЗЫСК", font=_pil_font(38, True), fill=(255, 220, 140))
+        draw.text((28, 118), "ПРЕСТУПНИК", font=_pil_font(22, True), fill=(140, 160, 200))
+        draw.text((28, 148), _pil_trunc(draw, name or "—", _pil_font(40, True), 900),
+                  font=_pil_font(40, True), fill=(255, 255, 255))
+        _draw_stars(draw, 70, 250, stars)
+        draw.text((520, 222), f"{stars}/5 звёзд", font=_pil_font(34, True), fill=(245, 190, 40))
+        draw.text((28, 318), "Причина:", font=_pil_font(24, True), fill=(140, 160, 200))
+        yy = 352
+        for line in _pil_wrap(draw, reason or "без причины", _pil_font(26), 920)[:4]:
+            draw.text((28, yy), line, font=_pil_font(26), fill=(230, 236, 255))
+            yy += 34
+        draw.text((28, 500), f"Выдал: {_pil_trunc(draw, issuer or '—', _pil_font(20), 420)} · "
+                             f"{_pil_trunc(draw, faction_name or '', _pil_font(20), 420)} · {dt(now())[:16]}",
+                  font=_pil_font(20), fill=(150, 165, 200))
+        draw.rounded_rectangle([8, 8, 992, 552], radius=18, outline=(150, 25, 35), width=4)
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=85)
+        return buf.getvalue()
+    except Exception as e:
+        log.warning("карточка розыска: %s", e)
+        return None
+
+
+def wanted_tablet_image(rows, faction_name):
+    if Image is None:
+        return None
+    try:
+        from io import BytesIO
+        img = Image.new("RGB", (1100, 720), (13, 18, 32))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([0, 0, 1100, 104], fill=(90, 20, 40))
+        draw.text((28, 18), "ПЛАНШЕТ РОЗЫСКА", font=_pil_font(42, True), fill=(255, 255, 255))
+        draw.text((28, 70), _pil_trunc(draw, faction_name or "Правоохранительные органы", _pil_font(22), 900),
+                  font=_pil_font(22), fill=(255, 210, 160))
+        headers = ((28, "№"), (84, "Преступник"), (420, "Розыск"), (560, "Причина"), (936, "Статус"))
+        for x, t in headers:
+            draw.text((x, 124), t, font=_pil_font(20, True), fill=(140, 165, 210))
+        y = 162
+        shown = rows[:12]
+        for i, r in enumerate(shown):
+            fill = (26, 32, 56) if i % 2 == 0 else (19, 24, 44)
+            draw.rounded_rectangle([16, y, 1084, y + 42], radius=10, fill=fill)
+            in_jail = (r.get("jail_until") or 0) > now()
+            draw.text((34, y + 9), str(i + 1), font=_pil_font(22, True), fill=(170, 185, 220))
+            draw.text((84, y + 9), _pil_trunc(draw, r.get("name") or "—", _pil_font(22, True), 320),
+                      font=_pil_font(22, True), fill=(255, 255, 255))
+            _draw_stars(draw, 432 + 12, y + 21, r.get("stars") or 0, r=10, gap=27)
+            draw.text((578, y + 10), _pil_trunc(draw, r.get("reason") or "—", _pil_font(21), 342),
+                      font=_pil_font(21), fill=(215, 224, 248))
+            st, col = ("В ТЮРЬМЕ", (245, 90, 90)) if in_jail else ("В РОЗЫСКЕ", (250, 185, 60))
+            draw.text((936, y + 10), st, font=_pil_font(20, True), fill=col)
+            y += 46
+        if not shown:
+            _center_text(draw, 550, 330, "Розыск пуст — преступников нет", 32, (170, 190, 225))
+            y = 390
+        draw.text((28, 672), f"Всего в розыске: {len(rows)}" + (f" · на планшете первые {len(shown)}" if len(rows) > len(shown) else ""),
+                  font=_pil_font(21), fill=(150, 168, 205))
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=85)
+        return buf.getvalue()
+    except Exception as e:
+        log.warning("планшет розыска: %s", e)
+        return None
+
+
+# ── тюрьма ──
+async def faction_release(b, uid):
+    """Срок вышел: снимаем тюрьму и розыск, сообщаем бывшему заключённому."""
+    u = await b.db.q1("SELECT jail_until FROM users WHERE id=?", (uid,))
+    if not u or not u.get("jail_until") or u["jail_until"] > now():
+        return False
+    await b.db.x("UPDATE users SET jail_until=0,jail_reason='' WHERE id=?", (uid,))
+    await b.db.x("DELETE FROM pch_wanted WHERE user_id=?", (uid,))
+    await b.send(uid, "🕊 Вы освободились из тюрьмы. Розыск снят, все команды снова доступны.")
+    return True
+
+
+async def faction_release_expired(b):
+    for r in await b.db.q("SELECT id FROM users WHERE jail_until>0 AND jail_until<=?", (now(),)):
+        await faction_release(b, r["id"])
+
+
+# ── арест: сцена «коп ходит первым» ──
+def arrest_kb(sess):
+    aid = sess["id"]
+    if sess["status"] == "cop_turn":
+        return ikb([[("🏃 Погнаться (55%)", {"cmd": "arrest_act", "aid": aid, "act": "chase"}, "primary"),
+                     ("🔫 По колёсам (40%)", {"cmd": "arrest_act", "aid": aid, "act": "shoot"}, "negative")]])
+    if sess["status"] == "suspect_turn":
+        return ikb([[("🏃 Бежать (60%)", {"cmd": "arrest_act", "aid": aid, "act": "run"}, "primary"),
+                     ("🚗 Угнать (45%)", {"cmd": "arrest_act", "aid": aid, "act": "car"}, "secondary")],
+                    [("🙌 Сдаться (−25% срока)", {"cmd": "arrest_act", "aid": aid, "act": "surrender"}, "positive")]])
+    return None
+
+
+def arrest_scene_text(sess, names):
+    cop = names.get(sess["cop_id"], f"id{sess['cop_id']}")
+    tgt = names.get(sess["target_id"], f"id{sess['target_id']}")
+    if sess["status"] == "cop_turn":
+        return (f"🚔 Сотрудник {cop} пытается задержать {tgt}.\n"
+                f"⭐ Розыск нарушителя: {sess['stars']}/5 · срок при задержании — {sess['sentence_min']} мин.\n"
+                f"⏳ Сейчас выбирает сотрудник: 🏃 Погнаться (55%) или 🔫 Стрелять по колёсам (40% — промах = побег гарантирован).")
+    if sess["status"] == "suspect_turn":
+        cop_act = "погнаться" if sess.get("cop_action") == "chase" else "стрелять по колёсам"
+        return (f"🚔 Сотрудник {cop} выбрал: {cop_act} — поймать не удалось!\n"
+                f"🏃 У нарушителя {tgt} есть 30 секунд:\n"
+                f"• 🏃 Бежать — шанс побега 60%\n"
+                f"• 🚗 Угнать машину — 45%, при провале +2 мин к сроку\n"
+                f"• 🙌 Сдаться — 100% задержание, но срок −25% ({-(-sess['sentence_min'] * 3 // 4)} мин)")
+    return sess.get("final_text") or "Сцена задержания завершена."
+
+
+async def _arrest_edit_scene(b, sess, text, kb_str=None):
+    if not sess or not sess.get("msg_id"):
+        return
+    p = dict(peer_id=sess["peer_id"], message_id=sess["msg_id"], message=text[:4000])
+    if kb_str:
+        p["keyboard"] = kb_str
+    try:
+        await b.vk("messages.edit", **p)
+    except Exception:
+        pass
+
+
+async def _arrest_finish(b, sess, caught, sentence_min, cause):
+    names, lns = await _fac_names(b, [sess["cop_id"], sess["target_id"]])
+    cop, tgt = lns[sess["cop_id"]], lns[sess["target_id"]]
+    if caught:
+        jail_until = now() + int(sentence_min) * 60
+        await b.db.x("UPDATE users SET jail_until=?,jail_reason=? WHERE id=?",
+                     (jail_until, sess.get("reason") or "розыск", sess["target_id"]))
+        final = (f"🚔 {cop} задержал {tgt}! {cause}\n"
+                 f"🔒 Срок: {sentence_min} мин (до {dt(jail_until)[11:16]}). "
+                 f"Розыск ({sess['stars']}★) снимется после освобождения.")
+        await b.send(sess["target_id"],
+                     f"🔒 Вас задержали! Срок в тюрьме: {sentence_min} мин. Причина: {sess.get('reason') or 'розыск'}. "
+                     f"После освобождения розыск будет снят.")
+    else:
+        final = f"🏃 {tgt} ушёл от сотрудника {cop}! {cause}\n⭐ Розыск ({sess['stars']}★) остаётся — его можно задержать снова."
+    await b.db.x("UPDATE pch_arrests SET status='done',sentence_min=?,final_text=? WHERE id=?",
+                 (int(sentence_min), final, sess["id"]))
+    sess = dict(sess, status="done", sentence_min=int(sentence_min), final_text=final)
+    return None, final, None, sess
+
+
+async def _arrest_timeout_locked(b, sess):
+    names, _ = await _fac_names(b, [sess["cop_id"], sess["target_id"]])
+    if sess["status"] == "cop_turn":
+        caught = random.random() * 100 < 55
+        if caught:
+            return await _arrest_finish(b, sess, True, sess["sentence_min"],
+                                        "Сотрудник замешкался, но всё же погнался и поймал нарушителя.")
+        sess = dict(sess, status="suspect_turn", cop_action="chase", expires=now() + 30)
+        await b.db.x("UPDATE pch_arrests SET status='suspect_turn',cop_action='chase',expires=? WHERE id=?",
+                     (sess["expires"], sess["id"]))
+        text = "⏳ Сотрудник не успел выбрать действие и автоматически погнался!\n" + arrest_scene_text(sess, names)
+        await b.send(sess["target_id"], text, ikb=arrest_kb(sess))
+        return None, text, arrest_kb(sess), sess
+    if sess["status"] == "suspect_turn":
+        mins = max(1, -(-sess["sentence_min"] * 3 // 4))
+        sess = dict(sess, suspect_action="surrender")
+        return await _arrest_finish(b, sess, True, mins,
+                                    "Нарушитель не успел сбежать за 30 секунд и автоматически сдался.")
+    return "❌ Сцена уже завершена.", None, None, sess
+
+
+async def arrest_apply_action(b, aid, uid, action):
+    """Ход сцены ареста. Возвращает (ошибка|тест, текст, клавиатура, сессия)."""
+    lock = getattr(b, "faction_lock", None)
+    if lock is None:
+        lock = b.faction_lock = asyncio.Lock()
+    async with lock:
+        sess = await b.db.q1("SELECT * FROM pch_arrests WHERE id=?", (aid,))
+        if not sess:
+            return "❌ Сцена задержания не найдена.", None, None, None
+        if sess["status"] not in ("cop_turn", "suspect_turn"):
+            return "❌ Эта сцена уже завершена.", None, None, sess
+        if sess["expires"] and sess["expires"] <= now():
+            err, text, kb, sess2 = await _arrest_timeout_locked(b, sess)
+            return "⏳ Время на действие вышло.", text, kb, sess2
+        names, _ = await _fac_names(b, [sess["cop_id"], sess["target_id"]])
+        if sess["status"] == "cop_turn":
+            if uid != sess["cop_id"]:
+                return "❌ Сейчас действие выбирает сотрудник.", None, None, sess
+            if action not in ("chase", "shoot"):
+                return "❌ Сотруднику доступно: погнаться или стрелять по колёсам.", None, None, sess
+            roll = random.random() * 100
+            sess = dict(sess, cop_action=action)
+            if action == "shoot" and roll >= 40:
+                return await _arrest_finish(b, sess, False, sess["sentence_min"],
+                                            "Сотрудник выстрелил по колёсам и промахнулся — побег гарантирован.")
+            if roll < (55 if action == "chase" else 40):
+                act_txt = "погнался и поймал" if action == "chase" else "выстрелил по колёсам и попал"
+                return await _arrest_finish(b, sess, True, sess["sentence_min"], f"Сотрудник {act_txt} нарушителя.")
+            sess = dict(sess, status="suspect_turn", expires=now() + 30)
+            await b.db.x("UPDATE pch_arrests SET status='suspect_turn',cop_action=?,expires=? WHERE id=?",
+                         (action, sess["expires"], sess["id"]))
+            text = arrest_scene_text(sess, names)
+            await b.send(sess["target_id"], text, ikb=arrest_kb(sess))
+            return None, text, arrest_kb(sess), sess
+        # suspect_turn
+        if uid != sess["target_id"]:
+            return "❌ Сейчас действие выбирает нарушитель.", None, None, sess
+        if action not in ("run", "car", "surrender"):
+            return "❌ Нарушителю доступно: бежать, угнать машину или сдаться.", None, None, sess
+        sess = dict(sess, suspect_action=action)
+        roll = random.random() * 100
+        if action == "surrender":
+            mins = max(1, -(-sess["sentence_min"] * 3 // 4))
+            return await _arrest_finish(b, sess, True, mins, "Нарушитель сдался.")
+        if action == "run":
+            if roll < 60:
+                return await _arrest_finish(b, sess, False, sess["sentence_min"], "Нарушитель убежал.")
+            return await _arrest_finish(b, sess, True, sess["sentence_min"], "Нарушитель споткнулся на бегу и был пойман.")
+        # car
+        if roll < 45:
+            return await _arrest_finish(b, sess, False, sess["sentence_min"], "Нарушитель угнал машину и ушёл от погони.")
+        return await _arrest_finish(b, sess, True, sess["sentence_min"] + 2,
+                                    "Попытка угона провалилась, срок увеличен на 2 минуты.")
+
+
+async def arrest_timeout(b, aid):
+    lock = getattr(b, "faction_lock", None)
+    if lock is None:
+        lock = b.faction_lock = asyncio.Lock()
+    async with lock:
+        sess = await b.db.q1("SELECT * FROM pch_arrests WHERE id=?", (aid,))
+        if not sess or sess["status"] not in ("cop_turn", "suspect_turn"):
+            return None
+        if not sess["expires"] or sess["expires"] > now():
+            return None
+        return await _arrest_timeout_locked(b, sess)
+
+
+async def faction_tick(b):
+    await faction_release_expired(b)
+    for r in await b.db.q("SELECT id FROM pch_arrests WHERE status IN ('cop_turn','suspect_turn') AND expires>0 AND expires<=? ORDER BY expires LIMIT 20",
+                          (now(),)):
+        res = await arrest_timeout(b, r["id"])
+        if res and res[1]:
+            _, text, kb, sess = res
+            if sess:
+                await _arrest_edit_scene(b, sess, text, kb)
+
+
+async def faction_loop(b):
+    """Каждые 5 секунд: освобождение из тюрьмы и тайм-ауты сцен ареста (30 секунд)."""
+    while True:
+        await asyncio.sleep(5)
+        try:
+            await faction_tick(b)
+        except Exception:
+            log.exception("faction_loop")
+
+
+async def arrest_start(b, c, tid):
+    """Команда /arrest: проверка прав и старт сцены. Возвращает текст ошибки или None (сцена уже отправлена)."""
+    fac, mem, ok = await faction_actor(b, c.uid, "arrest")
+    if not fac:
+        return "❌ Вы не состоите во фракции."
+    if fac["direction"] != "police":
+        return "❌ Задерживать может только фракция «Правоохранительные органы»."
+    if not ok:
+        return "❌ Арест доступен полиции с ранга 5 (право arrest) и выше."
+    if not tid or tid <= 0:
+        return "❗ Укажите нарушителя: /arrest @user"
+    if tid == c.uid:
+        return "❌ Себя задерживать не нужно."
+    if tid == OWNER:
+        return "❌ Владельца бота задержать нельзя."
+    await faction_release(b, tid)
+    tu = await b.db.q1("SELECT jail_until FROM users WHERE id=?", (tid,))
+    if tu and tu.get("jail_until") and tu["jail_until"] > now():
+        return "❌ Этот игрок уже в тюрьме."
+    w = await b.db.q1("SELECT * FROM pch_wanted WHERE user_id=? AND stars>0", (tid,))
+    if not w:
+        return "❌ У этого игрока нет розыска. Сначала выдайте звёзды: /su @user 1-5 «причина»."
+    busy = await b.db.q1(
+        "SELECT id FROM pch_arrests WHERE status IN ('cop_turn','suspect_turn') AND (cop_id=? OR target_id=?) LIMIT 1",
+        (tid, tid))
+    if busy:
+        return "❌ Этот игрок уже участвует в сцене задержания."
+    cop_busy = await b.db.q1(
+        "SELECT id FROM pch_arrests WHERE status IN ('cop_turn','suspect_turn') AND cop_id=? LIMIT 1", (c.uid,))
+    if cop_busy:
+        return "❌ У вас уже идёт сцена задержания."
+    stars = int(w["stars"] or 0)
+    sentence = stars * 5
+    cur = await b.db.x(
+        "INSERT INTO pch_arrests(cop_id,target_id,faction_id,peer_id,status,stars,sentence_min,reason,created,expires) "
+        "VALUES(?,?,?,?, 'cop_turn',?,?,?, ?,?)",
+        (c.uid, tid, fac["id"], c.peer, stars, sentence, w["reason"] or "", now(), now() + 30))
+    aid = cur if isinstance(cur, int) and cur > 0 else None
+    if not aid:
+        row = await b.db.q1("SELECT id FROM pch_arrests WHERE cop_id=? AND status='cop_turn' ORDER BY id DESC LIMIT 1", (c.uid,))
+        aid = row["id"] if row else 0
+    sess = await b.db.q1("SELECT * FROM pch_arrests WHERE id=?", (aid,))
+    names, lns = await _fac_names(b, [c.uid, tid])
+    text = arrest_scene_text(sess, names)
+    mid = await b.send(c.peer, text, ikb=arrest_kb(sess))
+    if isinstance(mid, int) and mid > 0:
+        await b.db.x("UPDATE pch_arrests SET msg_id=? WHERE id=?", (mid, aid))
+    await b.send(tid, f"🚔 Сотрудник {lns.get(c.uid, '')} пытается вас задержать! "
+                     f"Розыск: {stars}/5 · срок при задержании {sentence} мин. "
+                     f"Сначала выберет сотрудник, затем у вас будет 30 секунд на побег.")
+    return None
+
+
+async def arrest_command_choice(b, c, action):
+    sess = await b.db.q1(
+        "SELECT * FROM pch_arrests WHERE status IN ('cop_turn','suspect_turn') AND (cop_id=? OR target_id=?) ORDER BY id DESC LIMIT 1",
+        (c.uid, c.uid))
+    if not sess:
+        return await c.reply("❌ У вас нет активной сцены задержания.")
+    err, text, kb, sess2 = await arrest_apply_action(b, sess["id"], c.uid, action)
+    if err:
+        return await c.reply(err)
+    await _arrest_edit_scene(b, sess2 or sess, text, kb)
+    return await c.reply(text)
+
+
+# ── команды фракций ──
+@command("invite")
+async def h_faction_invite(b, c):
+    tid, _ = await b.target(c)
+    if not tid or tid <= 0:
+        return await c.reply("❗ Укажите игрока: /invite @user")
+    fac, mem, ok = await faction_actor(b, c.uid, "invite")
+    if not fac:
+        return await c.reply("❌ Вы не состоите во фракции.")
+    if not ok:
+        return await c.reply("❌ Приглашать могут лидер фракции (ранг 10) и владелец.")
+    if tid == c.uid:
+        return await c.reply("❌ Себя приглашать не нужно.")
+    if await faction_of(b, tid):
+        return await c.reply("❌ Этот игрок уже состоит во фракции. Сначала он должен выйти/быть исключённым.")
+    old = await b.db.q1("SELECT id FROM pch_faction_invites WHERE faction_id=? AND user_id=? AND status='pending'",
+                        (fac["id"], tid))
+    if old:
+        return await c.reply("❌ Приглашение этому игроку уже отправлено.")
+    cur = await b.db.x("INSERT INTO pch_faction_invites(faction_id,user_id,inviter,status,ts) VALUES(?,?,?,'pending',?)",
+                       (fac["id"], tid, c.uid, now()))
+    iid = cur if isinstance(cur, int) and cur > 0 else None
+    if not iid:
+        row = await b.db.q1("SELECT id FROM pch_faction_invites WHERE faction_id=? AND user_id=? AND status='pending' ORDER BY id DESC LIMIT 1",
+                            (fac["id"], tid))
+        iid = row["id"] if row else 0
+    names, lns = await _fac_names(b, [c.uid])
+    kb = ikb([[("✅ Вступить", {"cmd": "faction_inv", "iid": iid, "act": "accept"}, "positive"),
+               ("❌ Отклонить", {"cmd": "faction_inv", "iid": iid, "act": "decline"}, "negative")]])
+    await b.send(tid, f"🛡 {lns.get(c.uid, '')} приглашает вас во фракцию «{fac['name']}» "
+                     f"({FACTION_DIRS.get(fac['direction'], '')}).\n"
+                     f"Нажмите «Вступить» или отклоните приглашение. Также можно: /фракция принять",
+                 ikb=kb)
+    return await c.reply(f"✅ Приглашение во фракцию «{fac['name']}» отправлено игроку в личку.")
+
+
+@command("uninvite")
+async def h_faction_uninvite(b, c):
+    tid, rest = await b.target(c)
+    if not tid or tid <= 0:
+        return await c.reply("❗ Укажите игрока: /uninvite @user «причина»")
+    fac, mem, ok = await faction_actor(b, c.uid, "uninvite")
+    if not fac:
+        return await c.reply("❌ Вы не состоите во фракции.")
+    if not ok:
+        return await c.reply("❌ Исключать могут лидер фракции (ранг 10) и владелец.")
+    tm = await faction_member(b, fac["id"], tid)
+    if not tm:
+        return await c.reply("❌ Этот игрок не состоит в вашей фракции.")
+    if tid == OWNER and c.uid != OWNER:
+        return await c.reply("❌ Владельца бота исключить нельзя.")
+    if int(tm["rank"] or 0) >= 10 and c.uid != OWNER:
+        return await c.reply("❌ Лидера может исключить только владелец.")
+    if tid == c.uid and c.uid != OWNER:
+        return await c.reply("❌ Себя так не выгнать — понизьте ранг или попросите владельца.")
+    reason = _clean_phrase(rest) or "без причины"
+    await b.db.x("DELETE FROM pch_faction_members WHERE user_id=?", (tid,))
+    await b.db.x("DELETE FROM pch_faction_invites WHERE faction_id=? AND user_id=? AND status='pending'", (fac["id"], tid))
+    await b.db.x("UPDATE pch_arrests SET status='cancelled' WHERE cop_id=? AND status IN ('cop_turn','suspect_turn')", (tid,))
+    names, lns = await _fac_names(b, [c.uid])
+    await b.send(tid, f"🛡 Вы исключены из фракции «{fac['name']}». Причина: {reason}")
+    await b.log_a(c.uid, "faction_uninvite", tid, f"{fac['name']}: {reason}")
+    return await c.reply(f"✅ {lns.get(tid, 'Игрок')} исключён из фракции «{fac['name']}». Причина: {reason}")
+
+
+@command("rank")
+async def h_faction_rank(b, c):
+    tid, rest = await b.target(c)
+    if not tid or tid <= 0:
+        return await c.reply("❗ Укажите игрока и ранг 0-9: /rank @user 5")
+    num = None
+    for tok in rest.split():
+        if re.fullmatch(r"\d{1,2}", tok):
+            num = int(tok)
+            break
+    if num is None:
+        return await c.reply("❗ Укажите ранг 0-9: /rank @user 5")
+    if num < 0 or num > 10:
+        return await c.reply("❗ Ранг должен быть от 0 до 10.")
+    fac, mem, ok = await faction_actor(b, c.uid, "rank")
+    if not fac:
+        return await c.reply("❌ Вы не состоите во фракции.")
+    if not ok:
+        return await c.reply("❌ Ранги могут менять лидер фракции (ранг 10) и владелец.")
+    if num >= 10 and c.uid != OWNER:
+        return await c.reply("❌ Лидером (ранг 10) может назначить только владелец: /админ фракция лидер @user <фракция>")
+    tm = await faction_member(b, fac["id"], tid)
+    if not tm:
+        return await c.reply("❌ Этот игрок не состоит в вашей фракции.")
+    if tid == c.uid and c.uid != OWNER:
+        return await c.reply("❌ Свой ранг менять нельзя.")
+    names, lns = await _fac_names(b, [tid])
+    if num >= 10:
+        await faction_appoint_leader(b, fac, tid)
+    else:
+        await b.db.x("UPDATE pch_faction_members SET rank=? WHERE user_id=?", (num, tid))
+        if int(tm["rank"] or 0) >= 10:
+            await b.db.x("UPDATE pch_factions SET leader_id=0,updated=? WHERE id=?", (now(), fac["id"]))
+    await b.send(tid, f"🛡 Ваш ранг во фракции «{fac['name']}» изменён на {num} · {faction_rank_title(fac['direction'], num)}.")
+    await b.log_a(c.uid, "faction_rank", tid, f"{fac['name']}: ранг {num}")
+    return await c.reply(f"✅ {lns.get(tid, 'Игроку')} выдан ранг {num} · {faction_rank_title(fac['direction'], num)} "
+                         f"во фракции «{fac['name']}».")
+
+
+@command("gov", "гос")
+async def h_gov(b, c):
+    fac, mem, ok = await faction_actor(b, c.uid, "gov")
+    if not fac:
+        return await c.reply("❌ Вы не состоите во фракции.")
+    if not ok:
+        return await c.reply("❌ Государственные новости может отправлять лидер фракции (ранг 10) и владелец.")
+    text = _clean_phrase(c.raw)
+    if not text:
+        return await c.reply("❗ Укажите текст: /gov «текст новости»")
+    sender = (c.u or {}).get("name") or (await b.user(c.uid))["name"]
+    msg = f"📣 [ГОС] [{fac['name']}] [{sender}] {text}"
+    b.spawn(gov_broadcast(b, msg))
+    return await c.reply("✅ Сообщение ушло во все чаты и лички.")
+
+
+@command("su")
+async def h_su(b, c):
+    fac, mem, ok = await faction_actor(b, c.uid, "su")
+    if not fac:
+        return await c.reply("❌ Вы не состоите во фракции.")
+    if fac["direction"] != "police":
+        return await c.reply("❌ Розыск может выдавать только фракция «Правоохранительные органы».")
+    if not ok:
+        return await c.reply("❌ /su доступно полиции с ранга 5 (право su) и выше.")
+    tid, rest = await b.target(c)
+    if not tid or tid <= 0:
+        return await c.reply("❗ Укажите нарушителя: /su @user 1-5 «причина»")
+    toks = rest.split()
+    stars = None
+    for i, tok in enumerate(toks):
+        if re.fullmatch(r"[1-5]", tok):
+            stars = int(tok)
+            reason = _clean_phrase(" ".join(toks[i + 1:]))
+            break
+    if stars is None:
+        return await c.reply("❗ Укажите звёзды розыска от 1 до 5: /su @user 3 «причина»")
+    if tid == c.uid:
+        return await c.reply("❌ Себе розыск не выдаётся.")
+    if tid == OWNER:
+        return await c.reply("❌ Владельцу бота розыск не выдаётся.")
+    await faction_release(b, tid)
+    tu = await b.db.q1("SELECT jail_until FROM users WHERE id=?", (tid,))
+    if tu and tu.get("jail_until") and tu["jail_until"] > now():
+        return await c.reply("❌ Этот игрок уже в тюрьме — розыск после освобождения у него снимется сам.")
+    busy = await b.db.q1(
+        "SELECT id FROM pch_arrests WHERE status IN ('cop_turn','suspect_turn') AND (cop_id=? OR target_id=?) LIMIT 1",
+        (tid, tid))
+    if busy:
+        return await c.reply("❌ Сейчас идёт сцена задержания этого игрока.")
+    reason = reason or "без причины"
+    await b.db.x(
+        "INSERT OR REPLACE INTO pch_wanted(user_id,stars,reason,issuer,faction_id,ts) VALUES(?,?,?,?,?,?)",
+        (tid, stars, reason, c.uid, fac["id"], now()))
+    names, lns = await _fac_names(b, [c.uid, tid])
+    card = wanted_card_image(names.get(tid, f"id{tid}"), stars, reason, names.get(c.uid, ""), fac["name"])
+    text = (f"🚔 Сотрудник {lns.get(c.uid, '')} выдал розыск {lns.get(tid, '')}: {'★' * stars}"
+            f"{'☆' * (5 - stars)} ({stars}/5)\nПричина: {reason}")
+    await c.reply(text, img_data=card)
+    await b.send(tid, f"🚨 Вам выдан розыск: {stars}/5 ★\nПричина: {reason}\n"
+                     f"Выдал: {names.get(c.uid, '')} · фракция «{fac['name']}». "
+                     f"При задержании срок составит {stars * 5} мин.",
+                 img_data=card)
+    await b.log_a(c.uid, "su", tid, f"{stars}★ {reason}")
+    return None
+
+
+@command("arrest")
+async def h_arrest(b, c):
+    tid, _ = await b.target(c)
+    if not tid and c.args:
+        return await c.reply("❗ Укажите нарушителя: /arrest @user")
+    err = await arrest_start(b, c, tid)
+    if err:
+        return await c.reply(err)
+    return None
+
+
+@command("wanted")
+async def h_wanted(b, c):
+    fac, mem, ok = await faction_actor(b, c.uid, "wanted")
+    if not fac:
+        return await c.reply("❌ Вы не состоите во фракции.")
+    if fac["direction"] != "police":
+        return await c.reply("❌ Планшет розыска доступен только фракции «Правоохранительные органы».")
+    if not ok:
+        return await c.reply("❌ /wanted доступно полиции с ранга 5 (право wanted) и выше.")
+    rows = await b.db.q(
+        "SELECT w.user_id,w.stars,w.reason,w.issuer,w.ts,u.name,u.jail_until FROM pch_wanted w "
+        "JOIN users u ON u.id=w.user_id WHERE w.stars>0 ORDER BY w.stars DESC,w.ts ASC")
+    img = wanted_tablet_image(rows, fac["name"])
+    if not rows:
+        return await c.reply("🟥 ПЛАНШЕТ РОЗЫСКА\nЧисто: преступников в розыске нет.", img_data=img)
+    lines = [f"🟥 ПЛАНШЕТ РОЗЫСКА · «{fac['name']}»", "━━━━━━━━━━━━━━"]
+    for i, r in enumerate(rows[:20], 1):
+        jail = f" · 🔒 в тюрьме до {dt(r['jail_until'])[11:16]}" if (r.get("jail_until") or 0) > now() else ""
+        lines.append(f"{i}. {ln({'id': r['user_id'], 'name': r['name'] or ''})} — {'★' * r['stars']}"
+                     f"{'☆' * (5 - r['stars'])} ({r['reason'] or '—'}){jail}")
+    if len(rows) > 20:
+        lines.append(f"… и ещё {len(rows) - 20} (полный список — на планшете ниже)")
+    return await c.reply("\n".join(lines), img_data=img)
+
+
+@command("погнаться")
+async def h_arrest_chase(b, c):
+    return await arrest_command_choice(b, c, "chase")
+
+
+@command("стрелять")
+async def h_arrest_shoot(b, c):
+    return await arrest_command_choice(b, c, "shoot")
+
+
+@command("бежать")
+async def h_arrest_run(b, c):
+    return await arrest_command_choice(b, c, "run")
+
+
+@command("угнать")
+async def h_arrest_car(b, c):
+    return await arrest_command_choice(b, c, "car")
+
+
+@command("сдаться")
+async def h_arrest_surrender(b, c):
+    return await arrest_command_choice(b, c, "surrender")
+
+
+@command("фракция", "faction")
+async def h_faction(b, c):
+    sub = c.args[0].lower() if c.args else ""
+    if sub == "список":
+        facs = await b.db.q("SELECT * FROM pch_factions ORDER BY id")
+        if not facs:
+            return await c.reply("🛡 Фракций пока нет. Создаёт владелец: /админ фракция создать «название» «направление»")
+        lines = ["🛡 ФРАКЦИИ", "━━━━━━━━━━━━━━"]
+        for f in facs:
+            cnt = (await b.db.q1("SELECT COUNT(*) n FROM pch_faction_members WHERE faction_id=?", (f["id"],)))["n"]
+            lines.append(f"#{f['id']} «{f['name']}» — {FACTION_DIRS.get(f['direction'], f['direction'])} · участников: {cnt}")
+        return await c.reply("\n".join(lines))
+    if sub == "права":
+        fac, mem, _ = await faction_actor(b, c.uid)
+        if not fac:
+            return await c.reply("❌ Вы не состоите во фракции. Владельцу для чужой фракции: /админ фракция права <id> <ранг> <право> <вкл|выкл>")
+        if len(c.args) >= 4:
+            try:
+                rank = int(c.args[1])
+            except Exception:
+                return await c.reply("❗ Формат: /фракция права <ранг 0-10> <право> <вкл|выкл|сброс>")
+            perm = FACTION_PERM_ALIASES.get(c.args[2].lower())
+            if perm is None:
+                return await c.reply("❗ Право: invite, uninvite, rank, gov, su, arrest, wanted")
+            val = c.args[3].lower()
+            if val in ("сброс", "default", "auto"):
+                allowed = None
+            elif val in ("вкл", "on", "1", "да", "true"):
+                allowed = True
+            elif val in ("выкл", "off", "0", "нет", "false"):
+                allowed = False
+            else:
+                return await c.reply("❗ Третий аргумент: вкл, выкл или сброс")
+            if c.uid != OWNER:
+                _, _, ok_rank = await faction_actor(b, c.uid, "rank")
+                if not ok_rank:
+                    return await c.reply("❌ Права рангов может менять только лидер фракции и владелец.")
+                if rank >= 10:
+                    return await c.reply("❌ Права лидерского ранга (10) меняет только владелец.")
+            await faction_set_perm(b, fac["id"], rank, perm, allowed)
+            st = "сброшено к умолчанию" if allowed is None else ("включено" if allowed else "выключено")
+            return await c.reply(f"✅ Фракция «{fac['name']}»: рангу {rank} право {perm} — {st}.")
+        lines = [f"🛡 ПРАВА РАНГОВ · «{fac['name']}»", "━━━━━━━━━━━━━━",
+                 "Права: invite, uninvite, rank, gov, su, arrest, wanted"]
+        for rank in (0, 1, 5, 9, 10):
+            mem_r = {"rank": rank}
+            marks = []
+            for p in FACTION_PERMS:
+                marks.append(f"{p}:{'✅' if await faction_has_perm(b, fac, mem_r, p) else '—'}")
+            lines.append(f"{rank} · {faction_rank_title(fac['direction'], rank)}: " + " ".join(marks))
+        lines.append("\nМенять права: /фракция права <ранг> <право> <вкл|выкл|сброс> (лидер — ранги 0-9, владелец — любые)")
+        return await c.reply("\n".join(lines))
+    if sub in ("принять", "войти"):
+        inv = await b.db.q1("SELECT id FROM pch_faction_invites WHERE user_id=? AND status='pending' ORDER BY id DESC LIMIT 1",
+                            (c.uid,))
+        if not inv:
+            return await c.reply("❌ У вас нет подтверждённых приглашений во фракцию.")
+        return await c.reply(await faction_invite_respond(b, inv["id"], c.uid, True))
+    if sub in ("отклонить", "отказаться", "выйти"):
+        if sub == "выйти":
+            fac, mem, _ = await faction_actor(b, c.uid)
+            if not fac:
+                return await c.reply("❌ Вы не состоите во фракции.")
+            if int(mem["rank"] or 0) >= 10:
+                return await c.reply("❌ Лидер не может просто выйти — назначьте преемника через владельца.")
+            await b.db.x("DELETE FROM pch_faction_members WHERE user_id=?", (c.uid,))
+            return await c.reply(f"✅ Вы вышли из фракции «{fac['name']}».")
+        inv = await b.db.q1("SELECT id FROM pch_faction_invites WHERE user_id=? AND status='pending' ORDER BY id DESC LIMIT 1",
+                            (c.uid,))
+        if not inv:
+            return await c.reply("❌ У вас нет pending приглашений во фракцию.")
+        return await c.reply(await faction_invite_respond(b, inv["id"], c.uid, False))
+    if sub in ("", "инфо", "info"):
+        fac, mem, _ = await faction_actor(b, c.uid)
+        if not fac:
+            return await c.reply("❌ Вы не состоите во фракции. Посмотреть все фракции: /фракция список")
+        return await c.reply(await faction_info_text(b, fac))
+    return await c.reply("Использование: /фракция · /фракция инфо · /фракция список · /фракция права · /фракция принять")
+
+
+@command("админ", "admin")
+async def h_admin_faction(b, c):
+    """Команды владельца для фракций: /админ фракция создать|удалить|список|лидер|права|инфо"""
+    if not await b.owner_only(c):
+        return
+    args = c.args
+    if len(args) < 2 or args[0].lower() not in ("фракция", "faction"):
+        return await c.reply("👑 ВЛАДЕЛЕЦ · ФРАКЦИИ\n"
+                             "/админ фракция создать <название> <направление>\n"
+                             "Направления: Правоохранительные органы · Правительство · Здравоохранение · Новостная программа\n"
+                             "/админ фракция список\n"
+                             "/админ фракция лидер @user <название|id>\n"
+                             "/админ фракция права <id> <ранг> <право> <вкл|выкл|сброс>\n"
+                             "/админ фракция инфо <название|id>\n"
+                             "/админ фракция удалить <название|id>")
+    sub = args[1].lower()
+    if sub in ("создать", "create", "new"):
+        rest = " ".join(args[2:])
+        key, alias, pos = faction_dir_from_text(rest)
+        if not key:
+            return await c.reply("❗ Укажите направление: Правоохранительные органы · Правительство · "
+                                 "Здравоохранение · Новостная программа\nПример: /админ фракция создать Полиция Правоохранительные органы")
+        name = _clean_phrase(rest[:pos] + " " + rest[pos + len(alias):])
+        if len(name) < 2:
+            return await c.reply("❗ Укажите название фракции: /админ фракция создать <название> <направление>")
+        rows = await b.db.q("SELECT name FROM pch_factions")
+        if any((r["name"] or "").lower() == name.lower() for r in rows):
+            return await c.reply("❌ Фракция с таким названием уже существует.")
+        cur = await b.db.x("INSERT INTO pch_factions(name,direction,leader_id,created,updated) VALUES(?,?,?,?,?)",
+                           (name, key, OWNER, now(), now()))
+        fid = cur if isinstance(cur, int) and cur > 0 else None
+        if not fid:
+            row = await b.db.q1("SELECT id FROM pch_factions WHERE lower(name)=lower(?)", (name,))
+            fid = row["id"] if row else 0
+        owner_note = ""
+        if not await faction_of(b, OWNER):
+            await b.db.x("INSERT INTO pch_faction_members(user_id,faction_id,rank,joined) VALUES(?,?,10,?)",
+                         (OWNER, fid, now()))
+            owner_note = " Вы — лидер (ранг 10)."
+        else:
+            owner_note = " Вы уже состоите в другой фракции, поэтому лидером назначьте человека: /админ фракция лидер @user " + str(fid)
+        await b.log_a(OWNER, "faction_create", fid, f"{name} ({FACTION_DIRS[key]})")
+        return await c.reply(f"✅ Фракция «{name}» создана (id {fid}). Направление: {FACTION_DIRS[key]}.{owner_note}")
+    if sub in ("список", "list"):
+        return await _faction_list_text(b, c)
+    if sub in ("удалить", "delete", "del"):
+        fac = await faction_by_query(b, " ".join(args[2:]))
+        if not fac:
+            return await c.reply("❌ Фракция не найдена. Укажите название или id: /админ фракция удалить <название|id>")
+        cnt = (await b.db.q1("SELECT COUNT(*) n FROM pch_faction_members WHERE faction_id=?", (fac["id"],)))["n"]
+        await b.db.x("DELETE FROM pch_faction_members WHERE faction_id=?", (fac["id"],))
+        await b.db.x("DELETE FROM pch_faction_invites WHERE faction_id=?", (fac["id"],))
+        await b.db.x("DELETE FROM pch_faction_rank_perms WHERE faction_id=?", (fac["id"],))
+        await b.db.x("DELETE FROM pch_wanted WHERE faction_id=?", (fac["id"],))
+        await b.db.x("DELETE FROM pch_arrests WHERE faction_id=?", (fac["id"],))
+        await b.db.x("DELETE FROM pch_factions WHERE id=?", (fac["id"],))
+        await b.log_a(OWNER, "faction_delete", fac["id"], fac["name"])
+        return await c.reply(f"✅ Фракция «{fac['name']}» удалена. Участников выведено: {cnt}.")
+    if sub in ("лидер", "назначить", "главой", "leader"):
+        rest = " ".join(args[2:])
+        tid, left = await b.target(c, rest)
+        fac = await faction_by_query(b, left)
+        if not tid or not fac:
+            return await c.reply("❗ Формат: /админ фракция лидер @user <название|id фракции>")
+        curfac = await faction_of(b, tid)
+        if curfac and curfac["id"] != fac["id"]:
+            return await c.reply(f"❌ Этот игрок уже во фракции «{curfac['name']}». Игрок может быть только в одной фракции.")
+        await faction_appoint_leader(b, fac, tid)
+        names, lns = await _fac_names(b, [tid])
+        await b.send(tid, f"👑 Владелец назначил вас лидером фракции «{fac['name']}» (ранг 10).")
+        await b.log_a(OWNER, "faction_leader", tid, fac["name"])
+        return await c.reply(f"✅ {lns.get(tid, 'Игрок')} — лидер фракции «{fac['name']}» (ранг 10). Прошлый лидер понижен до 9.")
+    if sub == "права":
+        if len(args) < 6:
+            return await c.reply("❗ Формат: /админ фракция права <id> <ранг> <право> <вкл|выкл|сброс>")
+        try:
+            fid, rank = int(args[2]), int(args[3])
+        except Exception:
+            return await c.reply("❗ Формат: /админ фракция права <id> <ранг> <право> <вкл|выкл|сброс>")
+        fac = await b.db.q1("SELECT * FROM pch_factions WHERE id=?", (fid,))
+        perm = FACTION_PERM_ALIASES.get(args[4].lower())
+        if not fac or perm is None or not (0 <= rank <= 10):
+            return await c.reply("❗ Проверьте id фракции, ранг 0-10 и право: invite, uninvite, rank, gov, su, arrest, wanted")
+        val = args[5].lower()
+        allowed = None if val in ("сброс", "default", "auto") else True if val in ("вкл", "on", "1", "да", "true") else False if val in ("выкл", "off", "0", "нет", "false") else "bad"
+        if allowed == "bad":
+            return await c.reply("❗ Последнее значение: вкл, выкл или сброс")
+        await faction_set_perm(b, fid, rank, perm, allowed)
+        st = "сброшено к умолчанию" if allowed is None else ("включено" if allowed else "выключено")
+        return await c.reply(f"✅ Фракция «{fac['name']}»: рангу {rank} право {perm} — {st}.")
+    if sub in ("инфо", "info"):
+        fac = await faction_by_query(b, " ".join(args[2:]))
+        if not fac:
+            return await c.reply("❌ Фракция не найдена. Укажите название или id.")
+        return await c.reply(await faction_info_text(b, fac))
+    return await c.reply("Использование: /админ фракция создать|удалить|список|лидер|права|инфо")
+
+
+async def _faction_list_text(b, c):
+    facs = await b.db.q("SELECT * FROM pch_factions ORDER BY id")
+    if not facs:
+        return await c.reply("🛡 Фракций пока нет. Создаёт владелец: /админ фракция создать «название» «направление»")
+    lines = ["🛡 ФРАКЦИИ", "━━━━━━━━━━━━━━"]
+    for f in facs:
+        cnt = (await b.db.q1("SELECT COUNT(*) n FROM pch_faction_members WHERE faction_id=?", (f["id"],)))["n"]
+        lines.append(f"#{f['id']} «{f['name']}» — {FACTION_DIRS.get(f['direction'], f['direction'])} · участников: {cnt}")
+    return await c.reply("\n".join(lines))
 
 
 @command("alog", "журнал")
@@ -4516,6 +5575,7 @@ async def main():
         await bot.setup()
         bot.spawn(bot.notify_loop())
         bot.spawn(bot.durak_loop())
+        bot.spawn(faction_loop(bot))
         if VK_CONFIRM:
             log.info("Режим: Callback API")
             await asyncio.Event().wait()
