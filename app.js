@@ -231,6 +231,27 @@ async function selectDoc(id, scroll) {
   if (scroll) els.docView.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
+const THEME_KEY = 'bee-theme';
+function preferredTheme() {
+  try {
+    const p = localStorage.getItem(THEME_KEY) || 'system';
+    return ['light', 'dark', 'system'].includes(p) ? p : 'system';
+  } catch (e) { return 'system'; }
+}
+function resolveTheme(pref) {
+  return pref === 'system' ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : pref;
+}
+function applyTheme(pref, save) {
+  document.documentElement.dataset.theme = resolveTheme(pref);
+  document.documentElement.dataset.themePref = pref;
+  if (save) { try { localStorage.setItem(THEME_KEY, pref); } catch (e) {} }
+  document.querySelectorAll('[data-set-theme]').forEach((b) => {
+    b.setAttribute('aria-pressed', b.dataset.setTheme === pref ? 'true' : 'false');
+  });
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = document.documentElement.dataset.theme === 'dark' ? '#171410' : '#faf7f1';
+}
+
 function init() {
   els = {
     navTabs: document.getElementById('navTabs'),
@@ -262,6 +283,14 @@ function init() {
     row.addEventListener('click', () => selectDoc(d.id, true));
     els.docIndex.appendChild(row);
   });
+
+  applyTheme(preferredTheme(), false);
+  document.querySelectorAll('[data-set-theme]').forEach((b) => {
+    b.addEventListener('click', () => applyTheme(b.dataset.setTheme, true));
+  });
+  const mq = window.matchMedia('(prefers-color-scheme: dark)');
+  const onMq = () => { if (preferredTheme() === 'system') applyTheme('system', false); };
+  if (mq.addEventListener) mq.addEventListener('change', onMq); else if (mq.addListener) mq.addListener(onMq);
 
   els.searchInput.addEventListener('input', () => applyFilter(els.searchInput.value));
   document.getElementById('clearSearch').addEventListener('click', () => {

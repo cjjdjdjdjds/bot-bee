@@ -8,8 +8,21 @@
   --faint:#a79b86;
   --line:#dcd2bf;
   --accent:#8c6a1d;
+  --hover:#f4efe2;
+  color-scheme:light;
   --serif:'PT Serif',Georgia,'Times New Roman',serif;
   --sans:'PT Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
+}
+:root[data-theme="dark"]{
+  --paper:#171410;
+  --ink:#ece4d2;
+  --ink-soft:#cfc4ab;
+  --muted:#9a8f7a;
+  --faint:#6e6455;
+  --line:#3a332a;
+  --accent:#c9a24b;
+  --hover:#211c16;
+  color-scheme:dark;
 }
 *{margin:0;padding:0;box-sizing:border-box}
 html{scroll-behavior:smooth}
@@ -19,7 +32,7 @@ body{
   -webkit-font-smoothing:antialiased;
 }
 a{color:inherit}
-::selection{background:#ead9a8}
+::selection{background:var(--accent);color:var(--paper)}
 :focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 
 /* ── Шапка ─────────────────────────────── */
@@ -44,6 +57,10 @@ a{color:inherit}
   border-bottom:1px solid var(--accent);padding-bottom:1px;
 }
 .vk-link:hover{color:var(--accent)}
+.theme-switch{display:flex;gap:13px;align-items:center}
+.theme-switch button{background:none;border:0;border-bottom:1px solid transparent;padding:2px 0;cursor:pointer;font:400 13.5px var(--sans);color:var(--faint)}
+.theme-switch button:hover{color:var(--ink)}
+.theme-switch button[aria-pressed="true"]{color:var(--ink);font-weight:700;border-bottom-color:var(--ink)}
 
 /* ── Страница ─────────────────────────────── */
 .page{max-width:760px;margin:0 auto;padding:30px 24px 64px}
@@ -67,7 +84,7 @@ a{color:inherit}
   padding:16px 6px;cursor:pointer;text-align:left;
   font-family:var(--serif);color:var(--ink);
 }
-.idx-row:hover{background:#f4efe2}
+.idx-row:hover{background:var(--hover)}
 .idx-no{flex:none;width:36px;font-style:italic;font-size:17px;color:var(--faint)}
 .idx-main{display:block;min-width:0}
 .idx-name{display:block;font-size:21px;font-weight:700;line-height:1.3}
