@@ -4323,22 +4323,28 @@ async def h_news(b, c):
     return await _news_broadcast(b, c, urgent=False)
 
 
-@command("эфир")
+@command("эфир", "efir")
 async def h_urgent_news(b, c):
     return await _news_broadcast(b, c, urgent=True)
 
 
 async def _news_broadcast(b, c, urgent=False):
+    cmdname = "/эфир" if urgent else "/новость"
     fac, mem, ok = await faction_actor(b, c.uid, "news", direction="news")
-    if not fac:
-        return await c.reply("❌ Вы не состоите во фракции.")
-    if fac["direction"] != "news":
-        return await c.reply("❌ Новости ведёт только фракция «Новостная программа».")
+    if not fac or fac["direction"] != "news":
+        if c.uid == OWNER:
+            # Владелец публикует новости, даже если фракция «Новостная программа» ещё не создана:
+            # раньше в этом случае он получал отказ «Вы не состоите во фракции»
+            fac, ok = {"id": 0, "name": "Новостная программа", "direction": "news"}, True
+        elif not fac:
+            return await c.reply("❌ Вы не состоите во фракции.")
+        else:
+            return await c.reply("❌ Новости ведёт только фракция «Новостная программа».")
     if not ok:
-        return await c.reply("❌ /новость доступно новостной программе с ранга 5 (право news) и выше.")
+        return await c.reply(f"❌ {cmdname} доступно новостной программе с ранга 5 (право news) и выше.")
     text = _clean_phrase(c.raw)
     if not text:
-        return await c.reply("❗ Укажите текст: /новость «текст»")
+        return await c.reply(f"❗ Укажите текст: {cmdname} «текст»")
     sender = (c.u or {}).get("name") or (await b.user(c.uid))["name"]
     img = news_image(text, fac["name"], sender, urgent=urgent)
     tag = "СРОЧНО" if urgent else "НОВОСТИ"
