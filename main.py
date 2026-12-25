@@ -220,7 +220,7 @@ SCHEMA = [
        name TEXT, direction TEXT, leader_id INTEGER DEFAULT 0, created INTEGER DEFAULT 0, updated INTEGER DEFAULT 0,
        money INTEGER DEFAULT 0, tax_rate INTEGER DEFAULT 0, tax_last INTEGER DEFAULT 0, decree_count INTEGER DEFAULT 0)""",
     """CREATE TABLE IF NOT EXISTS pch_decrees(faction_id INTEGER, num INTEGER, text TEXT DEFAULT '',
-       author_id INTEGER DEFAULT 0, author_name TEXT DEFAULT '', ts INTEGER DEFAULT 0,
+       author_id INTEGER DEFAULT 0, author_name TEXT DEFAULT '', ts INTEGER DEFAULT 0, repealed INTEGER DEFAULT 0,
        PRIMARY KEY(faction_id,num))""",
     "CREATE INDEX IF NOT EXISTS idx_decrees_faction_num ON pch_decrees(faction_id,num)",
     """CREATE TABLE IF NOT EXISTS pch_faction_members(user_id INTEGER PRIMARY KEY, faction_id INTEGER,
@@ -764,6 +764,10 @@ class Bot:
                 await s.db.x("INSERT INTO roles(name,perms) VALUES(?,?)", (n, p))
         await s.reload_roles()
         s.chats = {r["peer_id"] for r in await s.db.q("SELECT peer_id FROM chats")}
+        try:
+            await s.db.x("ALTER TABLE pch_decrees ADD COLUMN repealed INTEGER DEFAULT 0")
+        except Exception:
+            pass
         try:
             await s.backfill_decrees()
         except Exception:
@@ -3844,7 +3848,7 @@ async def _faction_list_text(b, c):
 
 
 # ── РП-спецкоманды направлений: правительство / полиция / новости ──
-def decree_image(text, faction_name, sender, number, ts=None):
+def decree_image(text, faction_name, sender, number, ts=None, repealed=False):
     if Image is None:
         return None
     try:
@@ -3883,6 +3887,19 @@ def decree_image(text, faction_name, sender, number, ts=None):
         draw.text((1066 - (bb[2] - bb[0]) - 46, 638), sig, font=_pil_font(25, True), fill=(45, 38, 28))
         draw.ellipse([86, 540, 190, 644], fill=(168, 32, 42), outline=(120, 20, 30), width=3)
         _draw_star(draw, 138, 592, 30, True)
+        if repealed:
+            try:
+                stamp = Image.new("RGBA", (560, 140), (0, 0, 0, 0))
+                sd = ImageDraw.Draw(stamp)
+                sd.rounded_rectangle([6, 6, 554, 134], radius=18, outline=(178, 38, 48), width=8)
+                stxt = "ОТМЕНЁН"
+                bb = sd.textbbox((0, 0), stxt, font=_pil_font(84, True))
+                sd.text(((560 - (bb[2] - bb[0])) // 2, 24), stxt, font=_pil_font(84, True), fill=(178, 38, 48))
+                _bic = getattr(getattr(Image, "Resampling", Image), "BICUBIC", 3)
+                stamp = stamp.rotate(12, expand=True, resample=_bic)
+                img.paste(stamp, ((1100 - stamp.width) // 2, 300), stamp.split()[3])
+            except Exception:
+                pass
         buf = BytesIO()
         img.save(buf, "JPEG", quality=86)
         return buf.getvalue()
@@ -3990,6 +4007,8 @@ def decree_list_image(faction_name, rows, total):
         yy = 212
         for r in shown:
             snippet = " ".join((r.get("text") or DECREE_PLACEHOLDER).split())
+            if r.get("repealed"):
+                snippet = "[отменён] " + snippet
             if len(snippet) > 54:
                 snippet = snippet[:54].rstrip() + "…"
             when = dt(r["ts"])[:10] if r.get("ts") else "без даты"
@@ -4015,6 +4034,23 @@ def decree_list_image(faction_name, rows, total):
 @command("указ", "ukaz")
 async def h_decree(b, c):
     raw = (c.raw or "").strip()
+    # /указ отменить <номер> — отменить указ (лидер правительства/владелец);
+    # текст остаётся в архиве с пометкой «отменён», из выдачи не исчезает бесследно
+    cparts = raw.strip(" «»\"'").split()
+    if len(cparts) == 2 and cparts[0].lower() in ("отменить", "отмена", "cancel", "repeal") and cparts[1].isdigit():
+        fac, mem, ok = await faction_actor(b, c.uid, "decree", direction="gov")
+        if not fac or fac["direction"] != "gov" or not ok:
+            return await c.reply("❌ Отменять указы может лидер правительства (ранг 10) и владелец.")
+        num = int(cparts[1])
+        row = await b.db.q1("SELECT * FROM pch_decrees WHERE faction_id=? AND num=?", (fac["id"], num))
+        if not row:
+            cnt = int(fac.get("decree_count") or 0)
+            return await c.reply(f"❌ Указа №{num} нет в архиве. Всего указов: {cnt}.")
+        if row.get("repealed"):
+            return await c.reply(f"❌ Указ №{num} уже отменён.")
+        await b.db.x("UPDATE pch_decrees SET repealed=1 WHERE faction_id=? AND num=?", (fac["id"], num))
+        await b.log_a(c.uid, "decree_repeal", fac["id"], f"указ №{num} отменён")
+        return await c.reply(f"✅ Указ №{num} отменён. Он остаётся в архиве с пометкой «отменён»: /указ {num}")
     # /указ восстановить <номер> <текст> — вернуть полный текст старого указа в архив
     parts = raw.strip(" «»\"'").split(None, 2)
     if len(parts) >= 3 and parts[0].lower() in ("восстановить", "заполнить", "restore") and parts[1].isdigit():
@@ -4052,8 +4088,10 @@ async def h_decree(b, c):
         if not sender and row.get("author_id"):
             u = await b.db.q1("SELECT name FROM users WHERE id=?", (row["author_id"],))
             sender = (u or {}).get("name") or ""
-        img = decree_image(disp, fac["name"], sender, num, ts=row.get("ts") or 0)
+        img = decree_image(disp, fac["name"], sender, num, ts=row.get("ts") or 0, repealed=bool(row.get("repealed")))
         msg = f"📜 УКАЗ №{num} · [{fac['name']}]\n{disp}" + (f"\n— {sender}" if sender else "")
+        if row.get("repealed"):
+            msg += "\n\n⚠ Указ отменён."
         return await c.reply(msg, img_data=img)
     fac, mem, ok = await faction_actor(b, c.uid, "decree", direction="gov")
     if not fac:
@@ -4106,6 +4144,8 @@ async def h_decrees(b, c):
     lines = []
     for r in rows[-25:]:
         snippet = " ".join((r.get("text") or DECREE_PLACEHOLDER).split())
+        if r.get("repealed"):
+            snippet = "[отменён] " + snippet
         if len(snippet) > 54:
             snippet = snippet[:54].rstrip() + "…"
         when = dt(r["ts"])[:10] if r.get("ts") else "дата не сохранилась"
