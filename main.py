@@ -191,6 +191,7 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS pch_shop(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ref INTEGER, price INTEGER,
        stock INTEGER DEFAULT 0, unlimited INTEGER DEFAULT 1, sold INTEGER DEFAULT 0, ts INTEGER, UNIQUE(kind, ref))""",
     "CREATE TABLE IF NOT EXISTS pch_media(key TEXT PRIMARY KEY, att TEXT, sig TEXT)",
+    "CREATE TABLE IF NOT EXISTS pch_meta(key TEXT PRIMARY KEY, value TEXT DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS roles(name TEXT PRIMARY KEY, perms TEXT DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY, role TEXT)",
     "CREATE TABLE IF NOT EXISTS chats(peer_id INTEGER PRIMARY KEY, title TEXT DEFAULT '', seen INTEGER DEFAULT 0)",
@@ -378,12 +379,20 @@ def take_kb(rid):
 def suffixed(text):
     """Текст поста с припиской в конце; None — приписка уже стоит."""
     t = (text or "").rstrip()
-    if t.endswith(POST_SUFFIX):
+    if POST_SUFFIX in t:
         return None
     for old in OLD_SUFFIXES:
         if t.endswith(old):
             t = t[:-len(old)].rstrip()
     return f"{t}\n\n{POST_SUFFIX}" if t else POST_SUFFIX
+
+
+def post_author_ok(o):
+    """Пост сообщества, который можно дополнить: от имени группы, владельца или с подписью админа.
+    Случайные посты посетителей на стене не трогаем."""
+    if o.get("owner_id") != -VK_ID:
+        return False
+    return o.get("from_id") in (-VK_ID, OWNER) or bool(o.get("signer_id"))
 
 
 def build_att(post):
@@ -395,6 +404,8 @@ def build_att(post):
             out.append(x["url"])
         elif x.get("id") is not None and x.get("owner_id") is not None:
             out.append(f"{a['type']}{x['owner_id']}_{x['id']}" + (f"_{x['access_key']}" if x.get("access_key") else ""))
+        elif a.get("id") is not None and a.get("owner_id") is not None:
+            out.append(f"{a['type']}{a['owner_id']}_{a['id']}" + (f"_{a['access_key']}" if a.get("access_key") else ""))
         else:
             return None
     return out
@@ -749,6 +760,12 @@ class Bot:
                 await s.db.x("INSERT INTO roles(name,perms) VALUES(?,?)", (n, p))
         await s.reload_roles()
         s.chats = {r["peer_id"] for r in await s.db.q("SELECT peer_id FROM chats")}
+        try:
+            if not s.fixing and not await s.db.q1("SELECT value FROM pch_meta WHERE key='post_suffix_v1'"):
+                s.fixing = True
+                s.spawn(s.fix_all(0, OWNER, mark_key="post_suffix_v1"))
+        except Exception:
+            pass
         s.ready.set()
         log.info("Пчелка запущена: бесед %d, админов %d", len(s.chats), len(s.admins))
 
@@ -1156,10 +1173,21 @@ class Bot:
             except Exception as e:
                 log.warning("wall.edit поста %s: %s", o.get("id"), e)
 
-    async def fix_post(s, o):
+    async def _fetch_post(s, post_id):
+        if not post_id:
+            return None
+        try:
+            r = await s.vk("wall.getById", posts=f"-{VK_ID}_{post_id}")
+            items = r.get("items") if isinstance(r, dict) else r
+            return items[0] if items else None
+        except Exception:
+            return None
+
+    async def fix_post(s, o, _retry=True):
         """Добавляет (или обновляет) приписку. True — пост изменён. Если вложения нельзя безопасно
-        переслать в wall.edit, пост пропускается — лучше без приписки, чем потерять вложение."""
-        if o.get("owner_id") != -VK_ID or o.get("from_id") != -VK_ID:
+        переслать в wall.edit, пост пропускается — лучше без приписки, чем потерять вложение.
+        При неполном событии или неудачном edit пост перечитывается через wall.getById и пробуется ещё раз."""
+        if not post_author_ok(o):
             return False
         if o.get("copy_history") or o.get("post_type") not in (None, "post"):
             return False
@@ -1168,6 +1196,10 @@ class Bot:
             return False
         att = build_att(o)
         if att is None:
+            if _retry:
+                fresh = await s._fetch_post(o.get("id"))
+                if fresh:
+                    return await s.fix_post(fresh, _retry=False)
             log.warning("пост %s: нестандартные вложения, пропущен", o.get("id"))
             return False
         p = dict(owner_id=-VK_ID, post_id=o["id"], message=text)
@@ -1175,10 +1207,17 @@ class Bot:
             p["attachments"] = ",".join(att)
         if o.get("signer_id"):
             p["signed"] = 1
-        await s.vk("wall.edit", **p)
+        try:
+            await s.vk("wall.edit", **p)
+        except Exception:
+            if _retry:
+                fresh = await s._fetch_post(o.get("id"))
+                if fresh:
+                    return await s.fix_post(fresh, _retry=False)
+            raise
         return True
 
-    async def fix_all(s, limit, notify):
+    async def fix_all(s, limit, notify, mark_key=None):
         """Проходит по всем постам сообщества и добавляет приписку. Можно запускать повторно."""
         done = skipped = errors = offset = 0
         last, stop = "", False
@@ -1209,9 +1248,14 @@ class Bot:
                 if offset >= r.get("count", 0):
                     break
         except Exception as e:
-            last = str(e)
+            errors, last = errors + 1, str(e)
         finally:
             s.fixing = False
+            if mark_key and not errors:
+                try:
+                    await s.db.x("INSERT OR REPLACE INTO pch_meta(key,value) VALUES(?,?)", (mark_key, "1"))
+                except Exception:
+                    pass
         await s.send(notify, f"🛠 Приписка к постам: изменено {done}, пропущено {skipped} (уже есть, репосты, "
                              f"нестандартные вложения), ошибок {errors}." + (f"\nПоследняя ошибка: {last}" if last else ""))
 
@@ -2278,7 +2322,7 @@ AHELP = [
 ]
 OWNER_HELP = [
     "/фототест — проверить, загружаются ли картинки в ВК (покажет причину, если нет)",
-    "/fixposts [N] — приписка ко всем старым постам (N — только первые N, для проверки)",
+    "/fixposts [N] — приписка «За лайк и комментарий ты получишь награду🤫» ко всем постам (новые — автоматически, старые при первом запуске — тоже, N — только первые N)",
     "/roles — роли и права", "/newrole <имя> <права через запятую|all> — создать роль",
     "/roleperm <роль> +ban -mute — изменить права роли", "/delrole <роль> — удалить роль",
     "/setadmin @user <роль> — назначить админа бота", "/deladmin @user — снять админку", "/admins — список админов",
@@ -5864,7 +5908,7 @@ async def h_phototest(b, c):
     await c.reply(f"❌ Фото не загрузилось.\nПричина: {b.photo_err or 'неизвестно'}{hint}")
 
 
-@command("fixposts", "постыфикс")
+@command("fixposts", "постыфикс", "постфикс", "приписка")
 async def h_fixposts(b, c):
     if not await b.owner_only(c):
         return
@@ -5873,7 +5917,7 @@ async def h_fixposts(b, c):
     lim = int(c.args[0]) if c.args and c.args[0].isdigit() else 0
     b.fixing = True
     b.spawn(b.fix_all(lim, c.uid))
-    await c.reply(f"🛠 Добавляю приписку {'к первым ' + str(lim) + ' постам' if lim else 'ко всем постам'} сообщества. "
+    await c.reply(f"🛠 Добавляю приписку «{POST_SUFFIX}» {'к первым ' + str(lim) + ' постам' if lim else 'ко всем постам'} сообщества. "
                   f"Пришлю отчёт.")
 
 
