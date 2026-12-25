@@ -6005,9 +6005,22 @@ async def main():
         bot = Bot(http)
         # Хостингу нужен открытый порт: здесь же принимаем Callback API от ВК
         app = web.Application()
-        app.router.add_get("/", lambda r: web.Response(text="🐝 Пчелка работает"))
         app.router.add_post("/", bot.callback)
         app.router.add_post("/vk", bot.callback)
+        # Статический сайт законов: index.html/style.css/app.js и txt-документы
+        _base = os.path.dirname(os.path.abspath(__file__))
+
+        def _file(fname):
+            async def handler(request):
+                return web.FileResponse(os.path.join(_base, fname))
+
+            return handler
+
+        for _fname in ("index.html", "style.css", "app.js", "zakons.txt",
+                       "pravo_ustav.txt", "police_ustav.txt", "bol_ustav.txt", "smi_ustav.txt"):
+            app.router.add_get("/" + _fname, _file(_fname))
+        app.router.add_get("/", _file("index.html"))
+        app.router.add_get("/health", lambda r: web.Response(text="🐝 Пчелка работает"))
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 8080))).start()
