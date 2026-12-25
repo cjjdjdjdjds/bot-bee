@@ -219,6 +219,10 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS pch_factions(id INTEGER PRIMARY KEY AUTOINCREMENT,
        name TEXT, direction TEXT, leader_id INTEGER DEFAULT 0, created INTEGER DEFAULT 0, updated INTEGER DEFAULT 0,
        money INTEGER DEFAULT 0, tax_rate INTEGER DEFAULT 0, tax_last INTEGER DEFAULT 0, decree_count INTEGER DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS pch_decrees(faction_id INTEGER, num INTEGER, text TEXT DEFAULT '',
+       author_id INTEGER DEFAULT 0, author_name TEXT DEFAULT '', ts INTEGER DEFAULT 0,
+       PRIMARY KEY(faction_id,num))""",
+    "CREATE INDEX IF NOT EXISTS idx_decrees_faction_num ON pch_decrees(faction_id,num)",
     """CREATE TABLE IF NOT EXISTS pch_faction_members(user_id INTEGER PRIMARY KEY, faction_id INTEGER,
        rank INTEGER DEFAULT 0, joined INTEGER DEFAULT 0)""",
     "CREATE INDEX IF NOT EXISTS idx_fac_members_faction ON pch_faction_members(faction_id,rank)",
@@ -440,7 +444,7 @@ HELP = """🐝 ПЧЕЛКА · РП-экономика ВКонтакте
 🏢 /бизнес — пассивный доход
 🏠 /дом · 🚗 /машина — имущество: бонусы и мощь
 🏴 /клан — кланы, казна и битвы кланов
-🛡 /фракция — ваша фракция · 📜 /gov и /указ — гос.новости и указы · 📰 /новость — новости · 🚔 /wanted — планшет розыска
+🛡 /фракция — ваша фракция · 📜 /gov, /указ и /указы — гос.новости и указы · 📰 /новость — новости · 🚔 /wanted — планшет розыска
 ⚔️ /дуэль @user <ставка> — личный бой (с 3 уровня)
 ⭐ /вип — привилегии · /престиж — звезда за эндгейм-мёд (с 25 уровня)
 🗓 /сезон — текущий сезон · /сезон инфо — подробно о сезоне
@@ -761,6 +765,10 @@ class Bot:
         await s.reload_roles()
         s.chats = {r["peer_id"] for r in await s.db.q("SELECT peer_id FROM chats")}
         try:
+            await s.backfill_decrees()
+        except Exception:
+            pass
+        try:
             if not s.fixing and not await s.db.q1("SELECT value FROM pch_meta WHERE key='post_suffix_v1'"):
                 s.fixing = True
                 s.spawn(s.fix_all(0, OWNER, mark_key="post_suffix_v1"))
@@ -772,6 +780,36 @@ class Bot:
     async def reload_roles(s):
         s.roles = {r["name"]: set(filter(None, r["perms"].split(","))) for r in await s.db.q("SELECT * FROM roles")}
         s.admins = {r["user_id"]: r["role"] for r in await s.db.q("SELECT * FROM admins")}
+
+    async def backfill_decrees(s):
+        """Архив указов: для уже изданных указов заводим записи в pch_decrees. Полный текст
+        в базу раньше не писался (только счётчик decree_count и фото в чаты), поэтому
+        восстанавливаем доступное: начало текста (80 символов) и автора — из журнала alog,
+        для остальных номеров остаётся заглушка (пустой text), текст можно вернуть
+        командой /указ восстановить <номер> <текст>."""
+        facs = await s.db.q("SELECT id,decree_count FROM pch_factions WHERE COALESCE(decree_count,0)>0")
+        for fac in facs:
+            cnt = int(fac["decree_count"] or 0)
+            if cnt <= 0:
+                continue
+            have = {int(r["num"]) for r in await s.db.q("SELECT num FROM pch_decrees WHERE faction_id=?", (fac["id"],))}
+            logs = {}
+            for r in await s.db.q("SELECT admin,info,ts FROM alog WHERE action='decree' AND target=? ORDER BY ts", (fac["id"],)):
+                m = re.match(r"указ №(\d+):\s?(.*)$", r.get("info") or "", re.S)
+                if m:
+                    logs[int(m.group(1))] = (r.get("admin") or 0, (m.group(2) or "").strip(), r.get("ts") or 0)
+            for num in range(1, cnt + 1):
+                if num in have:
+                    continue
+                author_id, text, ts = logs.get(num, (0, "", 0))
+                author_name = ""
+                if author_id:
+                    u = await s.db.q1("SELECT name FROM users WHERE id=?", (author_id,))
+                    author_name = (u or {}).get("name") or ""
+                if len(text) >= 80:
+                    text = text.rstrip() + "…"  # в журнале сохранилось только начало текста
+                await s.db.x("INSERT OR IGNORE INTO pch_decrees(faction_id,num,text,author_id,author_name,ts) VALUES(?,?,?,?,?,?)",
+                             (fac["id"], num, text, author_id, author_name, ts))
 
     def spawn(s, coro):
         t = asyncio.create_task(coro)
@@ -3739,7 +3777,7 @@ async def _faction_list_text(b, c):
 
 
 # ── РП-спецкоманды направлений: правительство / полиция / новости ──
-def decree_image(text, faction_name, sender, number):
+def decree_image(text, faction_name, sender, number, ts=None):
     if Image is None:
         return None
     try:
@@ -3759,7 +3797,8 @@ def decree_image(text, faction_name, sender, number):
         for line in _pil_wrap(draw, text or "", _pil_font(28), 940)[:11]:
             draw.text((80, yy), line, font=_pil_font(28), fill=(45, 38, 28))
             yy += 40
-        draw.text((80, 642), dt(now())[:16], font=_pil_font(22), fill=(105, 90, 60))
+        draw.text((80, 642), dt(now())[:16] if ts is None else (dt(ts)[:16] if ts else "дата не сохранилась"),
+                  font=_pil_font(22), fill=(105, 90, 60))
         sig = f"— {_pil_trunc(draw, sender or '', _pil_font(25, True), 420)}"
         bb = draw.textbbox((0, 0), sig, font=_pil_font(25, True))
         draw.text((1066 - (bb[2] - bb[0]) - 46, 638), sig, font=_pil_font(25, True), fill=(45, 38, 28))
@@ -3829,28 +3868,159 @@ def news_image(text, faction_name, sender, urgent=False):
         return None
 
 
+DECREE_PLACEHOLDER = ("Текст этого указа не сохранился: он был издан до архива указов. "
+                      "Сохранились номер и сам факт издания.")
+
+
+async def decree_faction(b, uid):
+    """Правительство для архива указов: своя фракция, если она правительственная; владельцу —
+    любая правительственная; остальным — первая созданная. Архив доступен всем игрокам."""
+    mem = await b.db.q1("SELECT faction_id FROM pch_faction_members WHERE user_id=?", (uid,))
+    if mem:
+        fac = await b.db.q1("SELECT * FROM pch_factions WHERE id=?", (mem["faction_id"],))
+        if fac and fac["direction"] == "gov":
+            return fac
+    if uid == OWNER:
+        fac = await faction_resolve_for_owner(b, direction="gov")
+        if fac:
+            return fac
+    return await b.db.q1("SELECT * FROM pch_factions WHERE direction='gov' ORDER BY id LIMIT 1")
+
+
+def decree_list_image(faction_name, rows, total):
+    """Фото-список указов для /указы в стиле decree_image. rows — записи из pch_decrees
+    по возрастанию номера; на фото попадают последние 25."""
+    if Image is None or not rows:
+        return None
+    try:
+        from io import BytesIO
+        shown = rows[-25:]
+        height = 286 + len(shown) * 40 + (30 if total > len(shown) else 0)
+        img = Image.new("RGB", (1100, height), (238, 230, 205))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle([18, 18, 1082, height - 18], radius=14, outline=(120, 95, 45), width=5)
+        draw.rounded_rectangle([34, 34, 1066, height - 34], radius=10, outline=(160, 130, 70), width=2)
+        title = "УКАЗЫ"
+        bb = draw.textbbox((0, 0), title, font=_pil_font(54, True))
+        draw.text(((1100 - (bb[2] - bb[0])) // 2, 56), title, font=_pil_font(54, True), fill=(90, 65, 25))
+        sub = f"{faction_name or ''} · всего: {total}"
+        bb = draw.textbbox((0, 0), sub, font=_pil_font(26, True))
+        draw.text(((1100 - (bb[2] - bb[0])) // 2, 130), _pil_trunc(draw, sub, _pil_font(26, True), 900),
+                  font=_pil_font(26, True), fill=(120, 95, 45))
+        draw.line([180, 182, 920, 182], fill=(150, 120, 65), width=3)
+        yy = 212
+        for r in shown:
+            snippet = " ".join((r.get("text") or DECREE_PLACEHOLDER).split())
+            if len(snippet) > 54:
+                snippet = snippet[:54].rstrip() + "…"
+            when = dt(r["ts"])[:10] if r.get("ts") else "без даты"
+            num_part = f"№{r['num']}  "
+            date_part = f"   ·   {when}"
+            avail = 950 - draw.textlength(num_part, font=_pil_font(26)) - draw.textlength(date_part, font=_pil_font(26))
+            snippet = _pil_trunc(draw, snippet, _pil_font(26), max(int(avail), 120))
+            draw.text((80, yy), num_part + snippet + date_part, font=_pil_font(26), fill=(45, 38, 28))
+            yy += 40
+        if total > len(shown):
+            note = f"…и ещё {total - len(shown)} раньше. Любой указ открывается по номеру: /указ <номер>"
+        else:
+            note = "Полный текст указа: /указ <номер>"
+        draw.text((80, yy + 2), _pil_trunc(draw, note, _pil_font(22), 950), font=_pil_font(22), fill=(105, 90, 60))
+        buf = BytesIO()
+        img.save(buf, "JPEG", quality=86)
+        return buf.getvalue()
+    except Exception as e:
+        log.warning("список указов: картинка: %s", e)
+        return None
+
+
 @command("указ", "ukaz")
 async def h_decree(b, c):
+    raw = (c.raw or "").strip()
+    # /указ восстановить <номер> <текст> — вернуть полный текст старого указа в архив
+    parts = raw.strip(" «»\"'").split(None, 2)
+    if len(parts) >= 3 and parts[0].lower() in ("восстановить", "заполнить", "restore") and parts[1].isdigit():
+        fac, mem, ok = await faction_actor(b, c.uid, "decree", direction="gov")
+        if not fac or fac["direction"] != "gov" or not ok:
+            return await c.reply("❌ Восстанавливать тексты указов может лидер правительства (ранг 10) и владелец.")
+        num = int(parts[1])
+        row = await b.db.q1("SELECT * FROM pch_decrees WHERE faction_id=? AND num=?", (fac["id"], num))
+        cnt = int(fac.get("decree_count") or 0)
+        if not row and num > cnt:
+            return await c.reply(f"❌ Указа №{num} ещё не было: всего издано {cnt}.")
+        text = parts[2].strip(" «»\"'")
+        if not text:
+            return await c.reply("❗ Укажите текст: /указ восстановить <номер> «текст»")
+        if row:
+            await b.db.x("UPDATE pch_decrees SET text=? WHERE faction_id=? AND num=?", (text, fac["id"], num))
+        else:
+            await b.db.x("INSERT OR IGNORE INTO pch_decrees(faction_id,num,text,author_id,author_name,ts) VALUES(?,?,?,?,?,?)",
+                         (fac["id"], num, text, c.uid, "", 0))
+        await b.log_a(c.uid, "decree_restore", fac["id"], f"указ №{num}: {text[:80]}")
+        return await c.reply(f"✅ Текст указа №{num} сохранён в архив. Смотреть: /указ {num}")
+    text = _clean_phrase(c.raw)
+    # /указ <номер> — посмотреть указ из архива (доступно всем игрокам)
+    if text.isdigit():
+        fac = await decree_faction(b, c.uid)
+        if not fac:
+            return await c.reply("❌ Правительство ещё не создано — указов нет.")
+        num = int(text)
+        row = await b.db.q1("SELECT * FROM pch_decrees WHERE faction_id=? AND num=?", (fac["id"], num))
+        cnt = int(fac.get("decree_count") or 0)
+        if not row:
+            return await c.reply(f"❌ Указа №{num} нет. Всего указов: {cnt}. Список: /указы")
+        disp = row.get("text") or DECREE_PLACEHOLDER
+        sender = row.get("author_name") or ""
+        if not sender and row.get("author_id"):
+            u = await b.db.q1("SELECT name FROM users WHERE id=?", (row["author_id"],))
+            sender = (u or {}).get("name") or ""
+        img = decree_image(disp, fac["name"], sender, num, ts=row.get("ts") or 0)
+        msg = f"📜 УКАЗ №{num} · [{fac['name']}]\n{disp}" + (f"\n— {sender}" if sender else "")
+        return await c.reply(msg, img_data=img)
     fac, mem, ok = await faction_actor(b, c.uid, "decree", direction="gov")
     if not fac:
-        return await c.reply("❌ Вы не состоите во фракции.")
+        return await c.reply("❌ Вы не состоите во фракции. Посмотреть архив указов: /указы")
     if fac["direction"] != "gov":
-        return await c.reply("❌ Указы может издавать только фракция «Правительство».")
+        return await c.reply("❌ Указы может издавать только фракция «Правительство». Архив: /указы")
     if not ok:
-        return await c.reply("❌ Указы может издавать лидер правительства (ранг 10) и владелец.")
-    text = _clean_phrase(c.raw)
+        return await c.reply("❌ Указы может издавать лидер правительства (ранг 10) и владелец. Архив: /указы")
     if not text:
-        return await c.reply("❗ Укажите текст указа: /указ «текст»")
+        return await c.reply("❗ Издать указ: /указ «текст» · Посмотреть по номеру: /указ <номер> · Все указы: /указы")
     sender = (c.u or {}).get("name") or (await b.user(c.uid))["name"]
     await b.db.x("UPDATE pch_factions SET decree_count=COALESCE(decree_count,0)+1,updated=? WHERE id=?",
                  (now(), fac["id"]))
     row = await b.db.q1("SELECT decree_count FROM pch_factions WHERE id=?", (fac["id"],))
     number = int((row or {}).get("decree_count") or 1)
+    await b.db.x("INSERT OR REPLACE INTO pch_decrees(faction_id,num,text,author_id,author_name,ts) VALUES(?,?,?,?,?,?)",
+                 (fac["id"], number, text, c.uid, sender, now()))
     img = decree_image(text, fac["name"], sender, number)
     msg = f"📜 УКАЗ №{number} · [{fac['name']}]\n{text}\n— {sender}"
     b.spawn(gov_broadcast(b, msg, img_data=img))
     await b.log_a(c.uid, "decree", fac["id"], f"указ №{number}: {text[:80]}")
-    return await c.reply(f"✅ Указ №{number} с фото уходит во все чаты и лички.")
+    return await c.reply(f"✅ Указ №{number} с фото уходит во все чаты и лички. Архив: /указы")
+
+
+@command("указы", "decrees", "ukazy")
+async def h_decrees(b, c):
+    """Архив указов Правительства: фото-список для всех игроков. Полный указ — /указ <номер>."""
+    fac = await decree_faction(b, c.uid)
+    if not fac:
+        return await c.reply("❌ Правительство ещё не создано — указов нет.")
+    rows = await b.db.q("SELECT * FROM pch_decrees WHERE faction_id=? ORDER BY num", (fac["id"],))
+    total = max(len(rows), int(fac.get("decree_count") or 0))
+    if total <= 0:
+        return await c.reply(f"📜 «{fac['name']}» ещё не издавало указов.")
+    head = f"📜 УКАЗЫ · [{fac['name']}] · всего: {total}\n"
+    img = decree_list_image(fac["name"], rows, total)
+    if img:
+        return await c.reply(head + "Полный текст любого указа: /указ <номер>", img_data=img)
+    lines = []
+    for r in rows[-25:]:
+        snippet = " ".join((r.get("text") or DECREE_PLACEHOLDER).split())
+        if len(snippet) > 54:
+            snippet = snippet[:54].rstrip() + "…"
+        when = dt(r["ts"])[:10] if r.get("ts") else "дата не сохранилась"
+        lines.append(f"№{r['num']} — {snippet} · {when}")
+    return await c.reply(head + "\n".join(lines) + "\n\nПолный текст любого указа: /указ <номер>")
 
 
 @command("налог", "tax")
