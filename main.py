@@ -2783,8 +2783,46 @@ async def faction_has_perm(b, faction, member, perm):
     return faction_perm_default(faction, int(member["rank"] or 0), perm)
 
 
-async def faction_actor(b, uid, perm=None):
-    """(фракция, участник, есть_право) для текущего пользователя."""
+async def faction_resolve_for_owner(b, direction=None, query=""):
+    """Фракция для команд владельца вне его членства: по запросу, иначе по направлению
+    (сначала та, где владелец лидер), иначе единственная подходящая."""
+    if query:
+        fac = await faction_by_query(b, query)
+        if fac:
+            return fac
+    facs = await b.db.q("SELECT * FROM pch_factions ORDER BY id")
+    if not facs:
+        return None
+    if direction:
+        cand = [f for f in facs if f["direction"] == direction]
+        if not cand:
+            return None
+        owned = [f for f in cand if f["leader_id"] == OWNER]
+        return owned[0] if owned else cand[0]
+    owned = [f for f in facs if f["leader_id"] == OWNER]
+    if len(owned) == 1:
+        return owned[0]
+    return facs[0] if len(facs) == 1 else None
+
+
+async def faction_actor(b, uid, perm=None, direction=None, query=""):
+    """(фракция, участник, есть_право). Владелец может действовать от любой фракции,
+    даже не состоя в ней; его права не ограничиваются настройками рангов."""
+    if uid == OWNER:
+        if query:
+            qfac = await faction_by_query(b, query)
+            if not qfac:
+                return None, None, False
+            return qfac, {"user_id": uid, "faction_id": qfac["id"], "rank": 10}, True
+        fac = await faction_of(b, uid)
+        if fac and (direction is None or fac["direction"] == direction):
+            return fac, _member_dict(fac, uid), True
+        resolved = await faction_resolve_for_owner(b, direction)
+        if resolved:
+            return resolved, {"user_id": uid, "faction_id": resolved["id"], "rank": 10}, True
+        if fac:
+            return fac, _member_dict(fac, uid), True
+        return None, None, False
     fac = await faction_of(b, uid)
     if not fac:
         return None, None, False
@@ -3196,7 +3234,7 @@ async def faction_loop(b):
 
 async def arrest_start(b, c, tid):
     """Команда /arrest: проверка прав и старт сцены. Возвращает текст ошибки или None (сцена уже отправлена)."""
-    fac, mem, ok = await faction_actor(b, c.uid, "arrest")
+    fac, mem, ok = await faction_actor(b, c.uid, "arrest", direction="police")
     if not fac:
         return "❌ Вы не состоите во фракции."
     if fac["direction"] != "police":
@@ -3263,11 +3301,14 @@ async def arrest_command_choice(b, c, action):
 # ── команды фракций ──
 @command("invite")
 async def h_faction_invite(b, c):
-    tid, _ = await b.target(c)
+    tid, rest = await b.target(c)
     if not tid or tid <= 0:
         return await c.reply("❗ Укажите игрока: /invite @user")
-    fac, mem, ok = await faction_actor(b, c.uid, "invite")
+    query = _clean_phrase(rest) if c.uid == OWNER else ""
+    fac, mem, ok = await faction_actor(b, c.uid, "invite", query=query)
     if not fac:
+        if c.uid == OWNER and query:
+            return await c.reply("❌ Фракция не найдена. Укажите название или id после игрока: /invite @user <фракция|id>")
         return await c.reply("❌ Вы не состоите во фракции.")
     if not ok:
         return await c.reply("❌ Приглашать могут лидер фракции (ранг 10) и владелец.")
@@ -3302,6 +3343,10 @@ async def h_faction_uninvite(b, c):
     if not tid or tid <= 0:
         return await c.reply("❗ Укажите игрока: /uninvite @user «причина»")
     fac, mem, ok = await faction_actor(b, c.uid, "uninvite")
+    if c.uid == OWNER:
+        tfac = await faction_of(b, tid)
+        if tfac:
+            fac, mem, ok = tfac, {"user_id": c.uid, "faction_id": tfac["id"], "rank": 10}, True
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if not ok:
@@ -3340,6 +3385,10 @@ async def h_faction_rank(b, c):
     if num < 0 or num > 10:
         return await c.reply("❗ Ранг должен быть от 0 до 10.")
     fac, mem, ok = await faction_actor(b, c.uid, "rank")
+    if c.uid == OWNER:
+        tfac = await faction_of(b, tid)
+        if tfac:
+            fac, mem, ok = tfac, {"user_id": c.uid, "faction_id": tfac["id"], "rank": 10}, True
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if not ok:
@@ -3366,8 +3415,15 @@ async def h_faction_rank(b, c):
 
 @command("gov", "гос")
 async def h_gov(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "gov")
+    query = ""
+    parts = c.raw.strip().split(None, 1)
+    if parts and parts[0].lower().startswith("faction:"):
+        query = parts[0].split(":", 1)[1]
+        c.raw = parts[1] if len(parts) > 1 else ""
+    fac, mem, ok = await faction_actor(b, c.uid, "gov", query=query)
     if not fac:
+        if c.uid == OWNER and query:
+            return await c.reply("❌ Фракция не найдена. Использование: /gov faction:<id> «текст»")
         return await c.reply("❌ Вы не состоите во фракции.")
     if not ok:
         return await c.reply("❌ Государственные новости может отправлять лидер фракции (ранг 10) и владелец.")
@@ -3382,7 +3438,7 @@ async def h_gov(b, c):
 
 @command("su")
 async def h_su(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "su")
+    fac, mem, ok = await faction_actor(b, c.uid, "su", direction="police")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "police":
@@ -3444,7 +3500,7 @@ async def h_arrest(b, c):
 
 @command("wanted")
 async def h_wanted(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "wanted")
+    fac, mem, ok = await faction_actor(b, c.uid, "wanted", direction="police")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "police":
@@ -3775,7 +3831,7 @@ def news_image(text, faction_name, sender, urgent=False):
 
 @command("указ", "ukaz")
 async def h_decree(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "decree")
+    fac, mem, ok = await faction_actor(b, c.uid, "decree", direction="gov")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "gov":
@@ -3799,7 +3855,7 @@ async def h_decree(b, c):
 
 @command("налог", "tax")
 async def h_tax(b, c):
-    fac, mem, _ = await faction_actor(b, c.uid)
+    fac, mem, _ = await faction_actor(b, c.uid, direction="gov")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "gov":
@@ -3811,7 +3867,7 @@ async def h_tax(b, c):
                              f"💰 Казна фракции: {fm(fac.get('money') or 0)}\n"
                              f"Последний сбор: {dt(fac['tax_last'])[11:16] if fac.get('tax_last') else 'ещё не собирали'}\n"
                              "Менять ставку: /налог <0-25> · Собирать: /собратьналоги (раз в час)")
-    _, _, ok = await faction_actor(b, c.uid, "tax")
+    _, _, ok = await faction_actor(b, c.uid, "tax", direction="gov")
     if not ok:
         return await c.reply("❌ Налоги может менять и собирать лидер правительства (ранг 10) и владелец.")
     if not sub.isdigit():
@@ -3826,7 +3882,7 @@ async def h_tax(b, c):
 
 @command("собратьналоги", "collecttax")
 async def h_collect_tax(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "tax")
+    fac, mem, ok = await faction_actor(b, c.uid, "tax", direction="gov")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "gov":
@@ -3856,7 +3912,7 @@ async def h_collect_tax(b, c):
 
 @command("амнистия", "amnesty")
 async def h_amnesty(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "amnesty")
+    fac, mem, ok = await faction_actor(b, c.uid, "amnesty", direction="gov")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "gov":
@@ -3877,7 +3933,7 @@ async def h_amnesty(b, c):
 
 @command("штраф", "fine")
 async def h_fine(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "fine")
+    fac, mem, ok = await faction_actor(b, c.uid, "fine", direction="police")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "police":
@@ -3918,7 +3974,7 @@ async def h_fine(b, c):
 
 @command("освободить", "release")
 async def h_release(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "release")
+    fac, mem, ok = await faction_actor(b, c.uid, "release", direction="police")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "police":
@@ -3942,7 +3998,7 @@ async def h_release(b, c):
 
 @command("снятьрозыск", "unwanted")
 async def h_unwanted(b, c):
-    fac, mem, ok = await faction_actor(b, c.uid, "unwanted")
+    fac, mem, ok = await faction_actor(b, c.uid, "unwanted", direction="police")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "police":
@@ -3973,7 +4029,7 @@ async def h_urgent_news(b, c):
 
 
 async def _news_broadcast(b, c, urgent=False):
-    fac, mem, ok = await faction_actor(b, c.uid, "news")
+    fac, mem, ok = await faction_actor(b, c.uid, "news", direction="news")
     if not fac:
         return await c.reply("❌ Вы не состоите во фракции.")
     if fac["direction"] != "news":
